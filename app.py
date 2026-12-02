@@ -5,6 +5,7 @@ import html
 import math
 import unicodedata
 from collections import defaultdict
+from uuid import uuid4
 from pathlib import Path
 from datetime import datetime, date, timedelta
 from typing import Any
@@ -28,7 +29,7 @@ st.set_page_config(
 )
 
 CLUB = "UCD La Cañada Atlético"
-APP_VERSION = "5.2 · CMJ conectado a Google Sheets"
+APP_VERSION = "6.0 · Sesiones persistentes y participación TQR/RPE"
 CSV_TQR_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=0&single=true&output=csv"
 )
@@ -38,14 +39,39 @@ CSV_RPE_URL = (
 CSV_CMJ_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=339819547&single=true&output=csv"
 )
+# Una sola configuración inicial: nueva pestaña Planificacion_Sesiones del mismo
+# Google Sheets. Configurar CSV_SESSIONS_URL en Streamlit Secrets; también se
+# puede poner directamente aquí una URL publicada para esa pestaña.
+CSV_SESSIONS_URL = ""
 
 ROSTER = [
-    "Samu", "Enrique", "Nico", "Cotul", "Alex Rubio", "Iván", "Héctor",
-    "Antonio Jesús", "Jorge", "Diego Peña", "Aliaga", "Caye", "Luis",
-    "Jesús", "Alex Moya", "Iker", "Juanfe", "Pato", "Rouzki",
-    "Pablo Céspedes", "Akram", "Ettibary", "Pita", "Miguel Prado",
-    "Iker Soriano", "Ortega", "Alberto",
+    "Nico", "Cotul", "Alex Rubio", "Iván", "Héctor", "Antonio Jesús",
+    "Jorge", "Diego Peña", "Aliaga", "Caye", "Luis", "Jesus",
+    "Alex Moya", "Iker", "Pato", "Rouzki", "Pablo Céspedes", "Ettibary",
+    "Iker Soriano", "Alberto",
 ]
+# Nunca borrar respuestas de los exjugadores: solo quedan fuera de la
+# plantilla activa, análisis y accesos de jugador.
+REMOVED_PLAYERS = {"Akram", "Enrique", "Juanfe", "Miguel Prado", "Ortega", "Pita", "Samu"}
+
+
+def canonical_player(value: Any) -> str:
+    raw = str(value).strip()
+    return "Jesus" if raw == "Jesús" else raw
+
+
+def normalized_name(value: Any) -> str:
+    raw = canonical_player(value).casefold()
+    return "".join(c for c in unicodedata.normalize("NFKD", raw) if not unicodedata.combining(c))
+
+
+ACTIVE_KEYS = {normalized_name(name) for name in ROSTER}
+REMOVED_KEYS = {normalized_name(name) for name in REMOVED_PLAYERS}
+
+
+def is_active_player(value: Any) -> bool:
+    return normalized_name(value) in ACTIVE_KEYS
+
 # Fichas opcionales: completar jugadores.csv en el repositorio, sin cambiar
 # usuarios, contraseñas ni datos históricos de Google Sheets.
 PLAYER_PROFILE_FILE = Path(__file__).with_name("jugadores.csv")
@@ -60,7 +86,8 @@ def load_profiles() -> pd.DataFrame:
     for col in columns:
         if col not in df.columns:
             df[col] = ""
-    df["Usuario"] = df["Usuario"].astype(str).str.strip()
+    df["Usuario"] = df["Usuario"].astype(str).str.strip().map(canonical_player)
+    df = df[df["Usuario"].map(is_active_player)].drop_duplicates("Usuario", keep="last")
     return df[columns]
 
 
@@ -249,17 +276,19 @@ def extract_scale(value: Any) -> float | None:
 
 def normalize_tqr(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
-        return pd.DataFrame(columns=["Fecha","Jugador","TQR","Sueño","DOMS","Estrés","Zona"])
+        return pd.DataFrame(columns=["Fecha","Jugador","TQR","Sueño","DOMS","Estrés","Zona","ID_Sesion"])
     out = df.copy()
     time_col = find_col(out, "marca temporal")
     name_col = find_col(out, "nombre")
     if not time_col or not name_col:
-        return pd.DataFrame(columns=["Fecha","Jugador","TQR","Sueño","DOMS","Estrés","Zona"])
+        return pd.DataFrame(columns=["Fecha","Jugador","TQR","Sueño","DOMS","Estrés","Zona","ID_Sesion"])
     raw_dates = out[time_col].astype(str).str.strip()
     iso = pd.to_datetime(raw_dates, format="%Y-%m-%d %H:%M:%S", errors="coerce")
     local = pd.to_datetime(raw_dates, format="mixed", errors="coerce", dayfirst=True)
     out["Fecha"] = iso.fillna(local)
-    out["Jugador"] = out[name_col].astype(str).str.strip()
+    out["Jugador"] = out[name_col].astype(str).str.strip().map(canonical_player)
+    id_col = find_col(out, "id_sesion") or find_col(out, "id sesión")
+    out["ID_Sesion"] = out[id_col].fillna("").astype(str).str.strip() if id_col else ""
     mapping = {
         "TQR": "¿Cómo te sientes de recuperado",
         "Sueño": "Calidad de sueño",
@@ -279,7 +308,7 @@ def normalize_rpe(df: pd.DataFrame) -> pd.DataFrame:
 
     No crea ni altera filas en Google Sheets. Solo transforma datos para lectura.
     """
-    expected = ["Fecha", "Jugador", "RPE", "Minutos", "Carga", "Tipo", "Observaciones"]
+    expected = ["Fecha", "Jugador", "RPE", "Minutos", "Carga", "Tipo", "Observaciones", "ID_Sesion"]
     if df.empty:
         return pd.DataFrame(columns=expected)
     out = df.copy()
@@ -306,7 +335,12 @@ def normalize_rpe(df: pd.DataFrame) -> pd.DataFrame:
     dates_iso = pd.to_datetime(raw_dates, format="%Y-%m-%d %H:%M:%S", errors="coerce")
     dates_local = pd.to_datetime(raw_dates, dayfirst=True, errors="coerce", format="mixed")
     out["Fecha"] = dates_iso.fillna(dates_local)
-    out["Jugador"] = out[name_col].fillna("").astype(str).str.strip()
+    out["Jugador"] = out[name_col].fillna("").astype(str).str.strip().map(canonical_player)
+    id_col = find_col(out, "id_sesion") or find_col(out, "id sesión")
+    # Si hay una columna sin encabezado para ID_Sesion, también se reconoce.
+    if not id_col and len(out.columns) >= 7:
+        id_col = list(out.columns)[6]
+    out["ID_Sesion"] = out[id_col].fillna("").astype(str).str.strip() if id_col else ""
     out["RPE"] = pd.to_numeric(out[rpe_col].map(extract_scale), errors="coerce")
     out["Minutos"] = pd.to_numeric(out[mins_col], errors="coerce")
     out["Carga"] = out["RPE"] * out["Minutos"]
@@ -373,12 +407,48 @@ def login() -> None:
             password = st.text_input("Contraseña", type="password")
             submitted = st.form_submit_button("Entrar", type="primary", use_container_width=True)
         if submitted:
-            if username in users and users[username] == password:
-                st.session_state["user"] = username
-                st.session_state["role"] = "staff" if username in get_staff() else "jugador"
+            # Transición del usuario antiguo «Jesús» al nombre «Jesus».
+            lookup = username
+            if username == "Jesus" and username not in users and "Jesús" in users:
+                lookup = "Jesús"
+            staff = lookup in get_staff()
+            valid = lookup in users and users[lookup] == password
+            active = staff or is_active_player(lookup)
+            if valid and active:
+                st.session_state["user"] = lookup if staff else canonical_player(lookup)
+                st.session_state["role"] = "staff" if staff else "jugador"
                 st.rerun()
             else:
-                st.error("Usuario o contraseña incorrectos.")
+                st.error("Usuario o contraseña incorrectos, o acceso de jugador inactivo.")
+
+
+def already_registered_for_session(kind: str, player: str, session_id: str) -> bool:
+    """Comprobación de lectura y sesión local; no es una transacción en Sheets."""
+    # TQR es un cuestionario matinal: sin sesión asignada se limita a uno
+    # por futbolista y fecha. RPE puede repetirse si hay dos entrenamientos.
+    token = session_id or (date.today().isoformat() if kind == "TQR" else "")
+    if not token:
+        return False
+    if (kind, normalized_name(player), token) in st.session_state.get("form_submitted", set()):
+        return True
+    url = CSV_TQR_URL if kind == "TQR" else CSV_RPE_URL
+    try:
+        df = normalize_tqr(load_data(url)) if kind == "TQR" else normalize_rpe(load_data(url))
+        if df.empty: return False
+        who = df["Jugador"].map(normalized_name) == normalized_name(player)
+        if session_id:
+            return bool((who & df["ID_Sesion"].fillna("").astype(str).eq(session_id)).any())
+        return bool((who & df["Fecha"].dt.date.eq(date.today())).any())
+    except Exception:
+        # Si la lectura falla, no afirmar que el registro no exista.
+        raise ValueError(f"No se ha podido comprobar si este {kind} ya estaba registrado. Revisa Google Sheets antes de enviar.")
+
+
+def note_form_submission(kind: str, player: str, session_id: str) -> None:
+    token = session_id or (date.today().isoformat() if kind == "TQR" else "")
+    if token:
+        keys = st.session_state.setdefault("form_submitted", set())
+        keys.add((kind, normalized_name(player), token))
 
 
 def player_portal() -> None:
@@ -387,6 +457,7 @@ def player_portal() -> None:
     st.title(f"Hola, {player}")
     st.caption(f"Fecha de hoy: {date.today().strftime('%d/%m/%Y')}")
     st.info("Responde con sinceridad. Si tienes dolor importante o una molestia que empeora, comunícalo directamente al cuerpo técnico o al servicio sanitario.")
+    sessions, sessions_ready, _ = get_planned_sessions()
     tqr_tab, rpe_tab, history_tab = st.tabs(
         ["🌤️ Control de mañana", "🏃 Post-entrenamiento", "📈 Mi seguimiento"]
     )
@@ -394,6 +465,7 @@ def player_portal() -> None:
     with tqr_tab:
         st.subheader("Cuestionario de bienestar")
         with st.form("tqr_form", clear_on_submit=False):
+            selected_tqr, tqr_ambiguous = session_input(sessions, "tqr")
             recovery = st.select_slider(
                 "¿Cómo te sientes de recuperado?",
                 options=[1, 3, 5, 7, 9], value=7,
@@ -403,41 +475,44 @@ def player_portal() -> None:
                     9: "9 · Muy recuperado",
                 }[x],
             )
-            sleep = st.select_slider(
-                "Calidad del sueño (1 = muy mala, 5 = excelente)",
-                options=[1, 2, 3, 4, 5], value=3,
-            )
-            doms = st.select_slider(
-                "Dolor muscular / agujetas (1 = ninguno, 5 = muy alto)",
-                options=[1, 2, 3, 4, 5], value=1,
-            )
-            stress = st.select_slider(
-                "Estrés general (1 = muy bajo, 5 = muy alto)",
-                options=[1, 2, 3, 4, 5], value=2,
-            )
+            sleep = st.select_slider("Calidad del sueño (1 = muy mala, 5 = excelente)", options=[1,2,3,4,5], value=3)
+            doms = st.select_slider("Dolor muscular / agujetas (1 = ninguno, 5 = muy alto)", options=[1,2,3,4,5], value=1)
+            stress = st.select_slider("Estrés general (1 = muy bajo, 5 = muy alto)", options=[1,2,3,4,5], value=2)
             zone = st.text_input("Zona corporal con molestias (opcional)", placeholder="Ej. aductor derecho")
             tqr_ok = st.form_submit_button("Enviar bienestar", type="primary", use_container_width=True)
         if tqr_ok:
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            payload = [now, player, f"{recovery} - Escala de recuperación", f"{sleep} - Sueño",
-                       f"{doms} - DOMS", f"{stress} - Estrés", zone.strip()]
-            with st.spinner("Enviando respuesta…"):
-                ok, message = submit_to_sheet("Import_TQR", payload)
-            (st.success if ok else st.error)(message)
-            if ok:
-                load_data.clear()
+            if tqr_ambiguous and not selected_tqr:
+                st.error("Hay varias sesiones previstas: selecciona una para relacionar correctamente este TQR.")
+            else:
+                try:
+                    duplicate = already_registered_for_session("TQR", player, selected_tqr)
+                except ValueError as exc:
+                    st.error(str(exc))
+                    duplicate = True
+                if duplicate:
+                    st.warning("No se envía de nuevo: ya existe un TQR para este jugador y sesión, o no se ha podido confirmar su ausencia.")
+                else:
+                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    payload = [now, player, f"{recovery} - Escala de recuperación", f"{sleep} - Sueño",
+                               f"{doms} - DOMS", f"{stress} - Estrés", zone.strip()] + ([selected_tqr] if selected_tqr else [])
+                    with st.spinner("Enviando respuesta…"):
+                        ok, message = submit_to_sheet("Import_TQR", payload)
+                    (st.success if ok else st.error)(message)
+                    if ok:
+                        note_form_submission("TQR", player, selected_tqr)
+                        load_data.clear()
 
     with rpe_tab:
         st.subheader("Carga de la sesión")
         with st.form("rpe_form", clear_on_submit=False):
+            selected_rpe, rpe_ambiguous = session_input(sessions, "rpe")
             effort = st.select_slider(
                 "¿Cómo de exigente ha sido la sesión?",
-                options=list(range(1, 11)), value=3,
+                options=list(range(1,11)), value=3,
                 format_func=lambda x: {
-                    1: "1 · Muy ligero", 2: "2 · Ligero", 3: "3 · Moderado",
-                    4: "4 · Moderado +", 5: "5 · Duro", 6: "6 · Duro +",
-                    7: "7 · Muy duro", 8: "8 · Muy duro +",
-                    9: "9 · Muy muy duro", 10: "10 · Máximo",
+                    1:"1 · Muy ligero", 2:"2 · Ligero", 3:"3 · Moderado", 4:"4 · Moderado +",
+                    5:"5 · Duro", 6:"6 · Duro +", 7:"7 · Muy duro", 8:"8 · Muy duro +",
+                    9:"9 · Muy muy duro", 10:"10 · Máximo",
                 }[x],
             )
             session_type = st.selectbox("Tipo de sesión", [
@@ -448,25 +523,37 @@ def player_portal() -> None:
             observations = st.text_area("Observaciones o molestias (opcional)", placeholder="Cuéntanos cómo te has encontrado…")
             rpe_ok = st.form_submit_button("Registrar carga", type="primary", use_container_width=True)
         if rpe_ok:
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            payload = [now, player, f"{effort} - Escala RPE", session_type, int(minutes), observations.strip()]
-            with st.spinner("Registrando sesión…"):
-                ok, message = submit_to_sheet("Import_RPE", payload)
-            (st.success if ok else st.error)(message)
-            if ok:
-                load_data.clear()
-                st.caption(f"Carga interna estimada: {effort * int(minutes)} unidades (RPE × minutos).")
+            if rpe_ambiguous and not selected_rpe:
+                st.error("Hay varias sesiones previstas: selecciona a cuál corresponde este RPE.")
+            else:
+                try:
+                    duplicate = already_registered_for_session("RPE", player, selected_rpe)
+                except ValueError as exc:
+                    st.error(str(exc))
+                    duplicate = True
+                if duplicate:
+                    st.warning("No se envía de nuevo: ya existe un RPE para este jugador y sesión, o no se ha podido confirmar su ausencia.")
+                else:
+                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    payload = [now, player, f"{effort} - Escala RPE", session_type, int(minutes), observations.strip()] + ([selected_rpe] if selected_rpe else [])
+                    with st.spinner("Registrando sesión…"):
+                        ok, message = submit_to_sheet("Import_RPE", payload)
+                    (st.success if ok else st.error)(message)
+                    if ok:
+                        note_form_submission("RPE", player, selected_rpe)
+                        load_data.clear()
+                        st.caption(f"Carga interna estimada: {effort * int(minutes)} unidades (RPE × minutos).")
 
     with history_tab:
         st.subheader("Tu seguimiento")
         try:
             tqr = normalize_tqr(load_data(CSV_TQR_URL))
             rpe = normalize_rpe(load_data(CSV_RPE_URL))
-            tqr = tqr[tqr["Jugador"].str.casefold() == player.casefold()]
-            rpe = rpe[rpe["Jugador"].str.casefold() == player.casefold()]
-            c1, c2 = st.columns(2)
-            c1.metric("Respuestas de bienestar", len(tqr))
-            c2.metric("Sesiones registradas", len(rpe))
+            tqr = tqr[tqr["Jugador"].map(normalized_name) == normalized_name(player)]
+            rpe = rpe[rpe["Jugador"].map(normalized_name) == normalized_name(player)]
+            a, b = st.columns(2)
+            a.metric("Respuestas de bienestar", len(tqr))
+            b.metric("Sesiones registradas", len(rpe))
             if not tqr.empty:
                 st.markdown("**Bienestar reciente**")
                 st.line_chart(tqr.set_index("Fecha")[["TQR", "Sueño", "DOMS", "Estrés"]].tail(21))
@@ -480,47 +567,121 @@ def player_portal() -> None:
     st.divider()
     st.button("Cerrar sesión", on_click=logout)
 
-
 def semaforo(row: pd.Series) -> str:
-    tqr, doms = row.get("TQR"), row.get("DOMS")
-    zone = str(row.get("Zona", "") or "").strip()
-    if pd.isna(tqr):
-        return "⚪ Sin respuesta"
-    # Criterios iniciales tomados del documento compartido; no son diagnóstico médico.
-    if tqr <= 3 or (pd.notna(doms) and doms >= 3) or zone:
-        return "🔴 Revisar antes de entrenar"
-    if tqr == 4 or (pd.notna(doms) and doms == 2):
-        return "🟡 Atención"
-    return "🟢 Seguimiento habitual"
+    """Regla solicitada por el PF: rojo SOLO cuando DOMS >= 3."""
+    doms = pd.to_numeric(row.get("DOMS"), errors="coerce")
+    if pd.isna(doms): return "⚪ Sin DOMS"
+    if doms >= 3: return "🔴 Revisar DOMS"
+    if doms == 2: return "🟡 Atención DOMS"
+    return "🟢 DOMS bajo"
 
 
-
-# Las sesiones son planificación, no registros de carga. Se exportan para
-# persistir en GitHub; nunca se escriben automáticamente en Import_RPE.
-SESSION_FILE = Path(__file__).with_name("sesiones.csv")
-SESSION_COLS = ["Fecha", "Tipo", "Etiqueta", "Rival", "Notas"]
+# Persistencia exclusiva en Google Sheets. Una fila por cambio en la pestaña
+# Planificacion_Sesiones: se mantiene historial y la última versión de cada
+# ID_Sesion es la vigente (Estado = Activa / Archivada).
+SESSION_COLS = ["ID_Sesion", "Fecha", "Tipo", "Etiqueta", "Rival", "Notas",
+                "Esperados", "Estado", "Actualizado_en"]
 SESSION_TYPES = ["Campo", "Gimnasio", "Sesión de gimnasio + sesión de campo",
                  "Entrenamiento porteros + sesión de campo", "Partido", "Otro"]
 
-@st.cache_data(ttl=90,show_spinner=False)
-def load_sessions():
-    if not SESSION_FILE.exists():
+
+def session_csv_url() -> str:
+    return str(secret("CSV_SESSIONS_URL", CSV_SESSIONS_URL) or CSV_SESSIONS_URL).strip()
+
+
+def normalize_session_events(raw: pd.DataFrame) -> pd.DataFrame:
+    raw = raw.copy()
+    raw.columns = [str(c).strip() for c in raw.columns]
+    missing = [c for c in SESSION_COLS if c not in raw.columns]
+    if missing:
+        raise ValueError("Faltan encabezados de Planificacion_Sesiones: " + ", ".join(missing))
+    if raw.empty:
         return pd.DataFrame(columns=SESSION_COLS)
-    df=pd.read_csv(SESSION_FILE,dtype=str,keep_default_na=False,encoding="utf-8-sig")
-    for c in SESSION_COLS:
-        if c not in df: df[c]=""
-    return df[SESSION_COLS]
+    raw = raw[SESSION_COLS].fillna("").astype(str)
+    raw = raw[raw["ID_Sesion"].str.strip().ne("")].copy()
+    raw = raw.drop_duplicates("ID_Sesion", keep="last")
+    raw = raw[raw["Estado"].str.casefold().str.strip().ne("archivada")]
+    # Sheets puede mostrar fechas en formato ES (DD/MM/AAAA) aunque se
+    # enviaran en ISO. Mantenerlas internamente en AAAA-MM-DD.
+    raw_dates = raw["Fecha"].str.strip()
+    iso_dates = pd.to_datetime(raw_dates, format="%Y-%m-%d", errors="coerce")
+    local_dates = pd.to_datetime(raw_dates, format="mixed", dayfirst=True, errors="coerce")
+    raw["Fecha_dt"] = iso_dates.fillna(local_dates)
+    raw = raw.dropna(subset=["Fecha_dt"])
+    raw["Fecha"] = raw["Fecha_dt"].dt.strftime("%Y-%m-%d")
+    return raw[SESSION_COLS].sort_values(["Fecha", "ID_Sesion"]).reset_index(drop=True)
 
 
-def current_sessions():
-    if "sessions_edit" not in st.session_state:
-        st.session_state["sessions_edit"]=load_sessions().copy()
-    return st.session_state["sessions_edit"]
+def get_planned_sessions() -> tuple[pd.DataFrame, bool, str | None]:
+    url = session_csv_url()
+    empty = pd.DataFrame(columns=SESSION_COLS)
+    if not url:
+        return empty, False, ("Configura una vez CSV_SESSIONS_URL en Streamlit Secrets "
+                              "con el CSV publicado de la pestaña Planificacion_Sesiones.")
+    try:
+        return normalize_session_events(load_data(url)), True, None
+    except Exception as exc:
+        return empty, False, f"No se puede leer Planificacion_Sesiones: {exc}"
 
+
+def planned_for_day(sessions: pd.DataFrame, day: date, include_yesterday=False) -> pd.DataFrame:
+    if sessions.empty: return sessions.copy()
+    dates = {day.isoformat()}
+    if include_yesterday: dates.add((day - timedelta(days=1)).isoformat())
+    return sessions[sessions["Fecha"].isin(dates)].copy()
+
+
+def session_label(s: pd.Series) -> str:
+    return (f"{s['Fecha']} · {s['Tipo']} · {s['Etiqueta'] or s['ID_Sesion'][:8]}")
+
+
+def session_input(sessions: pd.DataFrame, kind: str) -> tuple[str, bool]:
+    """Asociación explícita: si hay dos sesiones en el día, obligar a elegir."""
+    day = date.today()
+    choices = planned_for_day(sessions, day, include_yesterday=(kind == "rpe"))
+    opts = [""] + choices["ID_Sesion"].tolist()
+    labels = {row["ID_Sesion"]: session_label(row) for _, row in choices.iterrows()}
+    chosen = st.selectbox(
+        "Sesión planificada" + (" (hoy o ayer)" if kind == "rpe" else " (hoy)"),
+        opts, index=1 if len(opts) == 2 else 0,
+        format_func=lambda val: labels.get(val, "Sin sesión planificada / no asociar"),
+        key=f"{kind}_id_sesion",
+    )
+    if len(opts) > 2:
+        st.caption("Hay varias sesiones: selecciona la correcta antes del envío.")
+    return chosen, len(opts) > 2
+
+
+def session_expected(row: pd.Series, players: list[str]) -> list[str]:
+    raw = str(row.get("Esperados", "")).strip()
+    if not raw: return list(players)
+    wanted = {normalized_name(x) for x in raw.split("|") if x.strip()}
+    return [p for p in players if normalized_name(p) in wanted]
+
+
+def session_records(df: pd.DataFrame, sessions: pd.DataFrame, selected: pd.Series) -> pd.DataFrame:
+    """Exactos por ID; legados por día SOLO si hay una única sesión ese día."""
+    if df.empty: return df.copy()
+    id_sesion = selected["ID_Sesion"]
+    session_day = selected["Fecha"]
+    out = df.copy()
+    if "ID_Sesion" not in out.columns: out["ID_Sesion"] = ""
+    id_values = out["ID_Sesion"].fillna("").astype(str).str.strip()
+    exact = out[id_values.eq(id_sesion)].copy()
+    exact["Vinculación"] = "ID de sesión"
+    same_day_count = int((sessions["Fecha"] == session_day).sum())
+    if same_day_count == 1:
+        legacy = out[id_values.eq("") & out["Fecha"].dt.date.eq(pd.Timestamp(session_day).date())].copy()
+        legacy["Vinculación"] = "Fecha (histórico, aproximado)"
+        return pd.concat([exact, legacy], ignore_index=True).sort_values("Fecha")
+    return exact.sort_values("Fecha")
+
+
+def append_planned_session(row: dict) -> tuple[bool, str]:
+    return submit_to_sheet("Planificacion_Sesiones", [str(row.get(c, "")) for c in SESSION_COLS])
 
 def player_key(value):
-    text=str(value).strip().casefold()
-    return "".join(ch for ch in unicodedata.normalize("NFKD",text) if not unicodedata.combining(ch))
+    return normalized_name(value)
 
 
 def valid_rpe(df):
@@ -629,7 +790,7 @@ def normalize_cmj(df: pd.DataFrame) -> pd.DataFrame:
     date_iso_only = pd.to_datetime(raw, format="%Y-%m-%d", errors="coerce")
     date_other = pd.to_datetime(raw, format="mixed", dayfirst=True, errors="coerce")
     out["Fecha"] = date_iso_seconds.fillna(date_iso_only).fillna(date_other)
-    out["Jugador"] = out[name_col].fillna("").astype(str).str.strip()
+    out["Jugador"] = out[name_col].fillna("").astype(str).str.strip().map(canonical_player)
     out["Altura_cm"] = pd.to_numeric(
         out[height_col].fillna("").astype(str).str.replace(",", ".", regex=False),
         errors="coerce",
@@ -752,82 +913,155 @@ def cmj_staff_entry(measurements: pd.DataFrame, player: str, remote: bool):
 
 
 def microcycle_table(sessions, match_day):
-    if sessions.empty: return pd.DataFrame(columns=["Fecha","Día relativo","Tipo","Etiqueta","Rival","Notas"])
-    out=sessions.copy()
-    out["Fecha_dt"]=pd.to_datetime(out["Fecha"],errors="coerce",format="%Y-%m-%d")
-    out=out.dropna(subset=["Fecha_dt"])
-    delta=(out["Fecha_dt"].dt.normalize()-pd.Timestamp(match_day).normalize()).dt.days
-    out["Día relativo"]=delta.map(lambda n: "MD" if n==0 else f"MD{n:+d}")
-    out=out[delta.between(-7,0)].sort_values("Fecha_dt")
-    return out[["Fecha","Día relativo","Tipo","Etiqueta","Rival","Notas"]]
+    base = ["Fecha", "Día relativo", "Tipo", "Etiqueta", "Rival", "Notas", "Esperados"]
+    if sessions.empty: return pd.DataFrame(columns=base)
+    out = sessions.copy()
+    out["Fecha_dt"] = pd.to_datetime(out["Fecha"], format="%Y-%m-%d", errors="coerce")
+    out = out.dropna(subset=["Fecha_dt"])
+    delta = (out["Fecha_dt"].dt.normalize() - pd.Timestamp(match_day).normalize()).dt.days
+    out["Día relativo"] = delta.map(lambda n: "MD" if n==0 else f"MD{n:+d}")
+    out = out[delta.between(-7,0)].sort_values("Fecha_dt")
+    return out[base]
 
 
-def participation_panel(rpe, players, sessions):
-    st.markdown('<div class="section-kicker">Seguimiento operativo</div>',unsafe_allow_html=True)
-    st.subheader("Control de participación · registros RPE")
-    st.caption("Se comprueba quién ha enviado RPE, no quién asistió físicamente. Una sesión sin respuesta no equivale a ausencia.")
+def participation_panel(df, players, sessions, kind):
+    st.markdown('<div class="section-kicker">Seguimiento operativo</div>', unsafe_allow_html=True)
+    st.subheader(f"Control de participación · registros {kind}")
+    st.caption("Se comprueba quién ha contestado; no se presupone asistencia física. La lista de esperados se guarda con la sesión.")
     if sessions.empty:
-        st.info("Primero planifica al menos una sesión en 'Microciclos'. No se presupone que todos entrenen cada día.")
+        st.info("No hay sesiones en la planificación. Créala en «Microciclos» y guárdala en Google Sheets.")
         return
-    sessions=sessions.copy()
-    sessions["Fecha_dt"]=pd.to_datetime(sessions["Fecha"],format="%Y-%m-%d",errors="coerce")
-    sessions=sessions.dropna(subset=["Fecha_dt"])
-    if sessions.empty:
-        st.info("No hay sesiones con fecha válida.")
-        return
-    options=sorted(sessions["Fecha_dt"].dt.date.unique(),reverse=True)
-    day=st.selectbox("Fecha de sesión planificada",options,format_func=lambda x:x.strftime("%d/%m/%Y"))
-    day_sessions=sessions[sessions["Fecha_dt"].dt.date==day]
-    st.dataframe(day_sessions[["Tipo","Etiqueta","Rival","Notas"]],hide_index=True,use_container_width=True)
-    st.caption("Si hay varias sesiones el mismo día, el formulario actual no permite atribuir cada RPE a una sesión concreta.")
-    eligible=st.multiselect("Jugadores convocados / esperados para registrar",players,default=players,
-                            help="Ajusta los esperados según convocatoria y disponibilidad; no se guarda fuera de esta sesión.")
-    recorded=rpe[rpe["Fecha"].dt.date==day] if not rpe.empty else rpe
-    keys={player_key(v) for v in recorded.get("Jugador",pd.Series(dtype=str))}
-    done=[p for p in eligible if player_key(p) in keys]
-    pending=[p for p in eligible if player_key(p) not in keys]
-    a,b,c=st.columns(3)
-    a.metric("Esperados",len(eligible));b.metric("RPE recibidos",len(done));c.metric("Pendientes",len(pending))
-    if eligible: st.progress(len(done)/len(eligible),text=f"Cumplimiento de registro: {len(done)}/{len(eligible)}")
+    options = sessions.sort_values("Fecha", ascending=False)["ID_Sesion"].tolist()
+    labels = {row["ID_Sesion"]: session_label(row) for _, row in sessions.iterrows()}
+    selected_id = st.selectbox("Sesión planificada", options, format_func=lambda sid: labels[sid], key=f"participation_{kind}")
+    selected = sessions[sessions["ID_Sesion"] == selected_id].iloc[0]
+    expected = session_expected(selected, players)
+    if not str(selected.get("Esperados", "")).strip():
+        st.caption("Esta sesión no tiene esperados definidos: se utiliza toda la plantilla activa. Edítala en Microciclos para fijarlos.")
+    if (sessions["Fecha"] == selected["Fecha"]).sum() > 1:
+        st.caption("Hay varias sesiones el mismo día: los registros históricos sin ID no pueden atribuirse a una sesión concreta.")
+    matched = session_records(df, sessions, selected)
+    matched = matched[matched["Jugador"].map(is_active_player)] if not matched.empty else matched
+    keys = {normalized_name(x) for x in matched.get("Jugador", pd.Series(dtype=str))}
+    done = [p for p in expected if normalized_name(p) in keys]
+    pending = [p for p in expected if normalized_name(p) not in keys]
+    a,b,c = st.columns(3)
+    a.metric("Esperados",len(expected)); b.metric(f"{kind} recibidos",len(done)); c.metric("Pendientes",len(pending))
+    if expected:
+        st.progress(len(done)/len(expected), text=f"Cumplimiento de registro: {len(done)}/{len(expected)}")
     left,right=st.columns(2)
     with left:
         st.markdown("**Registrados**")
-        st.dataframe(pd.DataFrame({"Jugador":done}),hide_index=True,use_container_width=True)
+        st.dataframe(pd.DataFrame({"Jugador":done}), hide_index=True,use_container_width=True)
     with right:
         st.markdown("**Pendientes de registrar**")
-        st.dataframe(pd.DataFrame({"Jugador":pending}),hide_index=True,use_container_width=True)
-        st.download_button("Descargar pendientes CSV",pd.DataFrame({"Jugador":pending}).to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"rpe_pendientes_{day}.csv",mime="text/csv")
+        st.dataframe(pd.DataFrame({"Jugador":pending}), hide_index=True,use_container_width=True)
+        st.download_button("Descargar pendientes CSV", pd.DataFrame({"Jugador":pending}).to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"{kind.lower()}_pendientes_{selected['Fecha']}_{selected_id[:8]}.csv", mime="text/csv")
+    if not matched.empty:
+        st.markdown(f"**Respuestas {kind} correspondientes a la sesión**")
+        fields = (["Fecha", "Jugador", "RPE", "Minutos", "Carga", "Tipo", "Observaciones", "Vinculación"]
+                  if kind == "RPE" else ["Fecha", "Jugador", "TQR", "Sueño", "DOMS", "Estrés", "Zona", "Vinculación"])
+        st.dataframe(matched[[c for c in fields if c in matched]].sort_values("Fecha", ascending=False),
+                     hide_index=True,use_container_width=True)
 
 
-def microcycles_panel(sessions):
-    st.markdown('<div class="section-kicker">Planificación deportiva</div>',unsafe_allow_html=True)
+def microcycles_panel(sessions, players, rpe, tqr, remote_ok, remote_error):
+    st.markdown('<div class="section-kicker">Planificación deportiva</div>', unsafe_allow_html=True)
     st.subheader("Calendario de microciclos")
-    st.caption("Planifica entrenamientos y partidos. Los cambios se guardan en la sesión del navegador hasta descargar sesiones.csv y subirlo al repositorio.")
+    st.caption("Sesiones compartidas y guardadas en Google Sheets. Ya no es necesario descargar sesiones.csv ni actualizar GitHub.")
+    if not remote_ok:
+        st.error(remote_error or "No se puede conectar con Planificacion_Sesiones.")
+        st.info("Hasta configurar la nueva pestaña no es posible guardar sesiones; no se harán guardados solo en memoria.")
+        return
+    if st.button("Actualizar planificación", key="refresh_sessions"):
+        load_data.clear(); st.rerun()
     with st.form("new_session",clear_on_submit=True):
-        c1,c2,c3=st.columns([1,2,1])
-        with c1: session_date=st.date_input("Fecha",value=date.today(),key="new_session_date")
-        with c2: kind=st.selectbox("Tipo",SESSION_TYPES)
-        with c3: label=st.text_input("Etiqueta",placeholder="MD-2, técnica…")
+        a,b,c = st.columns([1,2,1])
+        with a: session_date=st.date_input("Fecha",value=date.today(),key="new_session_date")
+        with b: kind=st.selectbox("Tipo",SESSION_TYPES)
+        with c: label=st.text_input("Etiqueta",placeholder="MD-2, técnica…")
         rival=st.text_input("Rival (si corresponde)")
         notes=st.text_input("Notas")
-        add=st.form_submit_button("Añadir sesión planificada",type="primary")
+        expected=st.multiselect("Jugadores esperados", players, default=players,
+                                help="La convocatoria es editable en cada sesión y se conserva en Google Sheets.")
+        add=st.form_submit_button("Guardar sesión en Google Sheets",type="primary")
     if add:
-        new=pd.DataFrame([{"Fecha":session_date.isoformat(),"Tipo":kind,"Etiqueta":label.strip(),
-                           "Rival":rival.strip(),"Notas":notes.strip()}])
-        st.session_state["sessions_edit"]=pd.concat([sessions,new],ignore_index=True)
-        st.success("Sesión añadida a la planificación local. Descarga el CSV para conservarla.")
-        sessions=st.session_state["sessions_edit"]
+        pending_id = st.session_state.setdefault("pending_new_session_id",uuid4().hex[:12])
+        row={"ID_Sesion":pending_id, "Fecha":session_date.isoformat(), "Tipo":kind,
+             "Etiqueta":label.strip(), "Rival":rival.strip(),"Notas":notes.strip(),
+             "Esperados":" | ".join(expected),"Estado":"Activa",
+             "Actualizado_en":datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        ok,msg=append_planned_session(row)
+        if ok:
+            st.session_state.pop("pending_new_session_id",None)
+            load_data.clear()
+            st.success("Sesión guardada en Google Sheets. Puede tardar unos instantes en verse en el calendario publicado.")
+        else:
+            st.error(msg)
+            st.warning(f"Antes de repetir, comprueba el ID {pending_id} en Planificacion_Sesiones; la fila podría existir pese al error.")
     if not sessions.empty:
-        st.markdown("**Editar planificación**")
-        edited=st.data_editor(sessions,num_rows="dynamic",hide_index=True,use_container_width=True,key="sessions_editor")
-        if st.button("Aplicar cambios de calendario"):
-            st.session_state["sessions_edit"]=edited[SESSION_COLS].fillna("").astype(str)
-            sessions=st.session_state["sessions_edit"]
-            st.success("Cambios aplicados en esta sesión.")
-        st.dataframe(sessions,use_container_width=True,hide_index=True)
-    st.download_button("Descargar sesiones.csv",sessions.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="sesiones.csv",mime="text/csv",use_container_width=True)
+        st.markdown("#### Consultar o modificar una sesión")
+        options=sessions.sort_values("Fecha",ascending=False)["ID_Sesion"].tolist()
+        labels={row["ID_Sesion"]:session_label(row) for _,row in sessions.iterrows()}
+        chosen_id=st.selectbox("Selecciona la sesión", options,format_func=lambda x:labels[x],key="edit_session_id")
+        selected=sessions[sessions["ID_Sesion"]==chosen_id].iloc[0]
+        st.caption(f"Identificador de sesión: {chosen_id}")
+        with st.form(f"session_update_{chosen_id}"):
+            a,b,c=st.columns([1,2,1])
+            with a: edate=st.date_input("Fecha planificada", value=pd.Timestamp(selected["Fecha"]).date())
+            with b: etype=st.selectbox("Tipo de sesión",SESSION_TYPES,index=SESSION_TYPES.index(selected["Tipo"]) if selected["Tipo"] in SESSION_TYPES else 0)
+            with c: etag=st.text_input("Etiqueta de sesión",value=selected["Etiqueta"])
+            erival=st.text_input("Rival",value=selected["Rival"])
+            enotes=st.text_input("Notas del entrenamiento",value=selected["Notas"])
+            eexpected=st.multiselect("Jugadores esperados en esta sesión",players,
+                                     default=session_expected(selected,players))
+            update=st.form_submit_button("Guardar cambios de sesión")
+        if update:
+            row={"ID_Sesion":chosen_id,"Fecha":edate.isoformat(),"Tipo":etype,
+                 "Etiqueta":etag.strip(),"Rival":erival.strip(),"Notas":enotes.strip(),
+                 "Esperados":" | ".join(eexpected),"Estado":"Activa",
+                 "Actualizado_en":datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+            same = all(row[c]==str(selected[c]) for c in SESSION_COLS if c!="Actualizado_en")
+            guard = (chosen_id,tuple(row[c] for c in SESSION_COLS if c != "Actualizado_en"))
+            if same or st.session_state.get("last_session_saved") == guard:
+                st.info("No hay cambios nuevos para guardar.")
+            else:
+                ok,msg=append_planned_session(row)
+                if ok:
+                    st.session_state["last_session_saved"]=guard
+                    load_data.clear()
+                    st.success("Cambios guardados. Se verán cuando se actualice la publicación CSV.")
+                else:
+                    st.error(msg)
+                    st.warning("Comprueba la hoja antes de reintentar, para evitar filas repetidas.")
+        with st.expander("Archivar sesión (sin borrar su histórico)"):
+            st.caption("La sesión dejará de mostrarse como activa, pero quedará en el historial de Google Sheets.")
+            if st.button("Confirmar archivo de sesión",key="archive_session"):
+                row={c:str(selected.get(c,"")) for c in SESSION_COLS}
+                row.update({"Estado":"Archivada","Actualizado_en":datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+                ok,msg=append_planned_session(row)
+                if ok:
+                    load_data.clear(); st.success("Sesión archivada en Google Sheets.")
+                else:
+                    st.error(msg);st.warning("Comprueba Google Sheets antes de repetir.")
+        st.markdown("#### Respuestas vinculadas a la sesión")
+        linked_rpe=session_records(rpe,sessions,selected)
+        linked_tqr=session_records(tqr,sessions,selected)
+        a,b=st.columns(2)
+        a.metric("Respuestas RPE",len(linked_rpe))
+        b.metric("Respuestas TQR",len(linked_tqr))
+        tabs=st.tabs(["RPE y observaciones", "TQR y bienestar"])
+        with tabs[0]:
+            if linked_rpe.empty: st.info("No hay RPE vinculados a esta sesión.")
+            else:
+                st.dataframe(linked_rpe[[c for c in ["Fecha","Jugador","RPE","Minutos","Carga","Observaciones","Vinculación"] if c in linked_rpe]],
+                             hide_index=True,use_container_width=True)
+        with tabs[1]:
+            if linked_tqr.empty: st.info("No hay TQR vinculados a esta sesión.")
+            else:
+                st.dataframe(linked_tqr[[c for c in ["Fecha","Jugador","TQR","DOMS","Sueño","Estrés","Zona","Vinculación"] if c in linked_tqr]],
+                             hide_index=True,use_container_width=True)
     st.divider()
     match_day=st.date_input("Fecha de partido (MD)",value=date.today(),key="md_day")
     micro=microcycle_table(sessions,match_day)
@@ -839,7 +1073,6 @@ def microcycles_panel(sessions):
         fig=px.bar(counts,x="Día relativo",y="Sesiones",color_discrete_sequence=[RED],text="Sesiones")
         fig.update_layout(title="Distribución del microciclo")
         st.plotly_chart(chart_style(fig,310),use_container_width=True)
-
 
 def analytics_panel(rpe, tqr, players):
     st.markdown('<div class="section-kicker">Ciencia del deporte</div>',unsafe_allow_html=True)
@@ -921,30 +1154,33 @@ def staff_portal() -> None:
 
     with st.sidebar:
         st.markdown("### 🔴 Primer equipo")
-        section = st.radio("Área", ["Panel de rendimiento", "Jugadores", "Participación RPE", "Análisis semanal", "Microciclos"], key="staff_section")
+        section = st.radio("Área", ["Panel de rendimiento", "Jugadores", "Participación RPE", "Participación TQR", "Análisis semanal", "Microciclos"], key="staff_section")
 
     profiles = load_profiles()
-    players = sorted((set(ROSTER) | set(profiles["Usuario"].dropna()) |
-                      set(tqr.get("Jugador", pd.Series(dtype=str)).dropna()) |
-                      set(rpe.get("Jugador", pd.Series(dtype=str)).dropna())) - {""})
+    players = sorted(set(ROSTER) | set(profiles["Usuario"].dropna()))
+    # Exjugadores fuera del panel, sin borrar sus respuestas de las hojas.
+    tqr = tqr[tqr["Jugador"].map(is_active_player)].copy() if not tqr.empty else tqr.copy()
+    rpe = rpe[rpe["Jugador"].map(is_active_player)].copy() if not rpe.empty else rpe.copy()
     rpe = valid_rpe(rpe)
     cmj, cmj_remote, cmj_error = get_cmj_records()
-    sessions = current_sessions()
+    cmj = cmj[cmj["Jugador"].map(is_active_player)].copy() if not cmj.empty else cmj
+    sessions, sessions_ready, sessions_error = get_planned_sessions()
     if section == "Participación RPE":
-        participation_panel(rpe,players,sessions)
+        participation_panel(rpe,players,sessions,"RPE")
+        return
+    if section == "Participación TQR":
+        participation_panel(tqr,players,sessions,"TQR")
         return
     if section == "Análisis semanal":
         analytics_panel(rpe,tqr,players)
         return
     if section == "Microciclos":
-        microcycles_panel(sessions)
+        microcycles_panel(sessions,players,rpe,tqr,sessions_ready,sessions_error)
         return
 
     if section == "Jugadores":
         profiles = load_profiles()
-        players = sorted((set(ROSTER) | set(profiles["Usuario"].dropna()) |
-                          set(tqr.get("Jugador", pd.Series(dtype=str)).dropna()) |
-                          set(rpe.get("Jugador", pd.Series(dtype=str)).dropna())) - {""})
+        players = sorted(set(ROSTER) | set(profiles["Usuario"].dropna()))
         st.subheader("Primer equipo · Gestión de plantilla")
         st.caption("Fichas, carga individual y edición de datos. Los cambios de fichas se exportan a CSV para conservarlos en el repositorio.")
         search = st.text_input("Buscar jugador", placeholder="Usuario, nombre o apellidos")
@@ -957,7 +1193,10 @@ def staff_portal() -> None:
         selected = st.selectbox("Seleccionar futbolista", filtered)
         if "profiles_edit" not in st.session_state:
             st.session_state["profiles_edit"] = profiles.copy()
-        working = st.session_state["profiles_edit"]
+        working = st.session_state["profiles_edit"].copy()
+        working["Usuario"] = working["Usuario"].map(canonical_player)
+        working = working[working["Usuario"].map(is_active_player)].drop_duplicates("Usuario", keep="last")
+        st.session_state["profiles_edit"] = working
         info = player_profile(selected, working)
         name = " ".join(x for x in [info.get("Nombre", ""), info.get("Apellidos", "")] if x).strip() or selected
         st.markdown(f"### {name}")
@@ -999,7 +1238,7 @@ def staff_portal() -> None:
                 chart_rpe["Día"] = chart_rpe["Fecha"].dt.date
                 daily = chart_rpe.groupby("Día", as_index=False)["Carga"].sum()
                 st.plotly_chart(px.bar(daily, x="Día", y="Carga", title="Evolución diaria de la carga interna"), use_container_width=True)
-                st.dataframe(own_rpe[["Fecha", "RPE", "Minutos", "Carga", "Tipo"]].sort_values("Fecha", ascending=False), use_container_width=True, hide_index=True)
+                st.dataframe(own_rpe[["Fecha", "RPE", "Minutos", "Carga", "Tipo", "Observaciones", "ID_Sesion"]].sort_values("Fecha", ascending=False), use_container_width=True, hide_index=True)
             else:
                 st.info("No hay sesiones RPE reconocidas para este futbolista. Comprueba la coincidencia del nombre de usuario con Google Sheets.")
             if not own_tqr.empty:
@@ -1040,8 +1279,7 @@ def staff_portal() -> None:
         return
 
     tqr["Semáforo"] = tqr.apply(semaforo, axis=1) if not tqr.empty else []
-    all_players = sorted(set(tqr.get("Jugador", pd.Series(dtype=str)).dropna().tolist()) |
-                         set(rpe.get("Jugador", pd.Series(dtype=str)).dropna().tolist()))
+    all_players = players
     today = date.today()
     with st.sidebar:
         st.header("Filtros")
@@ -1101,7 +1339,7 @@ def staff_portal() -> None:
             view["Fecha"] = view["Fecha"].dt.strftime("%d/%m/%Y %H:%M")
             view = view.sort_values(["Semáforo", "TQR"], ascending=[True, True])
             st.dataframe(view, use_container_width=True, hide_index=True)
-            st.caption("El semáforo es una señal de seguimiento, no un diagnóstico ni una autorización médica para entrenar.")
+            st.caption("Semáforo rojo exclusivamente si DOMS ≥ 3. TQR bajo o molestias no activan por sí solos el rojo; se consultan en sus columnas. No es diagnóstico médico.")
             if red_count:
                 st.warning(f"Hay {red_count} jugador(es) que requieren revisión individual antes de decidir la carga.")
             if not recent_tqr.empty:
@@ -1126,6 +1364,14 @@ def staff_portal() -> None:
                 RPE_medio=("RPE", "mean")
             ).sort_values("Carga_total", ascending=False)
             st.dataframe(per_player, use_container_width=True, hide_index=True)
+            with st.expander("Observaciones individuales de RPE", expanded=True):
+                obs = recent_rpe.copy()
+                obs = obs[obs["Observaciones"].astype(str).str.strip().ne("")]
+                if obs.empty:
+                    st.info("No hay observaciones RPE registradas en este periodo.")
+                else:
+                    st.dataframe(obs[["Fecha","Jugador","Tipo","RPE","Minutos","Observaciones"]]
+                                 .sort_values("Fecha",ascending=False),hide_index=True,use_container_width=True)
             st.caption("UA = RPE de la sesión × minutos. Comparar tendencias del mismo jugador es más útil que interpretar un valor aislado.")
     with tab3:
         st.subheader("Histórico de un jugador")
@@ -1155,6 +1401,14 @@ def staff_portal() -> None:
                          f"Última respuesta: {ptqr.iloc[-1]['Fecha']:%d/%m/%Y %H:%M}")
                 st.write(f"Última carga registrada: {prpe.iloc[-1]['Carga']:.0f} UA · "
                          f"{prpe.iloc[-1]['Fecha']:%d/%m/%Y %H:%M}")
+            if not prpe.empty:
+                st.markdown("**Observaciones registradas en RPE**")
+                obs = prpe[prpe["Observaciones"].astype(str).str.strip().ne("")]
+                if obs.empty:
+                    st.caption("No hay comentarios de este jugador.")
+                else:
+                    st.dataframe(obs[["Fecha","Tipo","Observaciones"]].sort_values("Fecha",ascending=False),
+                                 hide_index=True,use_container_width=True)
             st.divider()
             st.markdown("### Seguimiento CMJ · salto vertical")
             if cmj_error:
