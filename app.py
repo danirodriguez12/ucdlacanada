@@ -42,7 +42,13 @@ CSV_CMJ_URL = (
 # Una sola configuración inicial: nueva pestaña Planificacion_Sesiones del mismo
 # Google Sheets. Configurar CSV_SESSIONS_URL en Streamlit Secrets; también se
 # puede poner directamente aquí una URL publicada para esa pestaña.
-CSV_SESSIONS_URL = ""
+
+CSV_SESSIONS_URL = (
+    "https://docs.google.com/spreadsheets/d/e/"
+    "2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/"
+    "pub?gid=616643810&single=true&output=csv"
+)
+  
 
 ROSTER = [
     "Nico", "Cotul", "Alex Rubio", "Iván", "Héctor", "Antonio Jesús",
