@@ -44,9 +44,7 @@ CSV_CMJ_URL = (
 # puede poner directamente aquí una URL publicada para esa pestaña.
 
 CSV_SESSIONS_URL = (
-    "https://docs.google.com/spreadsheets/d/e/"
-    "2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/"
-    "pub?gid=616643810&single=true&output=csv"
+    "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=616643810&single=true&output=csv"
 )
   
 
