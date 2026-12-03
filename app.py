@@ -29,7 +29,7 @@ st.set_page_config(
 )
 
 CLUB = "UCD La Cañada Atlético"
-APP_VERSION = "6.0 · Sesiones persistentes y participación TQR/RPE"
+APP_VERSION = "7.0 · Dirección deportiva: resumen y PDF"
 CSV_TQR_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=0&single=true&output=csv"
 )
@@ -39,14 +39,13 @@ CSV_RPE_URL = (
 CSV_CMJ_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=339819547&single=true&output=csv"
 )
-# Una sola configuración inicial: nueva pestaña Planificacion_Sesiones del mismo
-# Google Sheets. Configurar CSV_SESSIONS_URL en Streamlit Secrets; también se
-# puede poner directamente aquí una URL publicada para esa pestaña.
-
+# Lectura de la pestaña Planificacion_Sesiones, publicada como CSV.
+# Los datos se guardan mediante el webhook configurado en Streamlit Secrets.
 CSV_SESSIONS_URL = (
-    "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=616643810&single=true&output=csv"
+    "https://docs.google.com/spreadsheets/d/e/"
+    "2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/"
+    "pub?gid=616643810&single=true&output=csv"
 )
-  
 
 ROSTER = [
     "Nico", "Cotul", "Alex Rubio", "Iván", "Héctor", "Antonio Jesús",
@@ -111,6 +110,8 @@ def age_from_birthdate(value: str) -> str:
 
 
 DEFAULT_STAFF = ["Manuelcarminati", "Danirodriguez", "Nicorodriguez", "Danimoreno"]
+# Acceso de lectura para dirección deportiva; NO requiere modificar los Secrets actuales.
+DEFAULT_DIRECTORS = ["Nicorodriguez"]
 
 # Identidad visual: interfaz compacta de rendimiento, sin alterar autenticación.
 st.markdown("""
@@ -228,6 +229,21 @@ def get_staff() -> set[str]:
         return {str(x) for x in values}
     except Exception:
         return set(DEFAULT_STAFF)
+
+
+def get_directors() -> set[str]:
+    """Usuarios autorizados a ver solo el resumen de dirección deportiva.
+
+    La lista opcional `director_users` en Secrets permite reutilizar la app
+    en otros clubes. Por defecto, Nico mantiene su contraseña actual.
+    """
+    try:
+        users = st.secrets.get("director_users", DEFAULT_DIRECTORS)
+    except Exception:
+        users = DEFAULT_DIRECTORS
+    if isinstance(users, str):
+        users = [users]
+    return {str(user).strip().casefold() for user in users if str(user).strip()}
 
 
 def init_state() -> None:
@@ -415,12 +431,14 @@ def login() -> None:
             lookup = username
             if username == "Jesus" and username not in users and "Jesús" in users:
                 lookup = "Jesús"
+            director = lookup.casefold() in get_directors()
             staff = lookup in get_staff()
             valid = lookup in users and users[lookup] == password
-            active = staff or is_active_player(lookup)
+            active = director or staff or is_active_player(lookup)
             if valid and active:
-                st.session_state["user"] = lookup if staff else canonical_player(lookup)
-                st.session_state["role"] = "staff" if staff else "jugador"
+                st.session_state["user"] = lookup if (director or staff) else canonical_player(lookup)
+                # El perfil director tiene prioridad, aunque esté en staff_users.
+                st.session_state["role"] = "director" if director else ("staff" if staff else "jugador")
                 st.rerun()
             else:
                 st.error("Usuario o contraseña incorrectos, o acceso de jugador inactivo.")
@@ -620,8 +638,7 @@ def get_planned_sessions() -> tuple[pd.DataFrame, bool, str | None]:
     url = session_csv_url()
     empty = pd.DataFrame(columns=SESSION_COLS)
     if not url:
-        return empty, False, ("Configura una vez CSV_SESSIONS_URL en Streamlit Secrets "
-                              "con el CSV publicado de la pestaña Planificacion_Sesiones.")
+        return empty, False, ("Falta la URL CSV publicada de Planificacion_Sesiones en el código.")
     try:
         return normalize_session_events(load_data(url)), True, None
     except Exception as exc:
@@ -1133,6 +1150,391 @@ def analytics_panel(rpe, tqr, players):
         st.plotly_chart(chart_style(fig,480),use_container_width=True)
 
 
+
+
+# ============================================================================
+# DIRECCIÓN DEPORTIVA (solo lectura). El staff mantiene TODOS sus módulos.
+# ============================================================================
+def build_director_summary(tqr: pd.DataFrame, rpe: pd.DataFrame,
+                           sessions: pd.DataFrame, cmj: pd.DataFrame,
+                           players: list[str], end_date: date, days: int,
+                           sessions_available: bool, cmj_available: bool) -> dict:
+    """Construye un resumen agregado; nunca expone registros individuales.
+
+    El porcentaje de respuesta utiliza la convocatoria planificada, NO la
+    asistencia real. Los RPE/TQR sin ID se vinculan por fecha únicamente cuando
+    hay una sola sesión planificada en ese día, como en la V6.1.
+    """
+    start = end_date - timedelta(days=days - 1)
+    beginning = pd.Timestamp(start)
+    ending = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+    active = {normalized_name(p) for p in players}
+
+    def in_window(df: pd.DataFrame, begin, finish) -> pd.DataFrame:
+        if df.empty or "Fecha" not in df:
+            return df.copy()
+        return df[(df["Fecha"] >= begin) & (df["Fecha"] < finish)].copy()
+
+    tqr = tqr[tqr["Jugador"].map(normalized_name).isin(active)].copy() if not tqr.empty else tqr.copy()
+    rpe = valid_rpe(rpe)
+    rpe = rpe[rpe["Jugador"].map(normalized_name).isin(active)].copy() if not rpe.empty else rpe.copy()
+    tqr_current = in_window(tqr, beginning, ending)
+    rpe_current = in_window(rpe, beginning, ending)
+    rpe_previous = in_window(rpe, beginning - pd.Timedelta(days=days), beginning)
+    total_load = float(rpe_current["Carga"].sum()) if not rpe_current.empty else 0.0
+    old_load = float(rpe_previous["Carga"].sum()) if not rpe_previous.empty else 0.0
+    change_pct = (100.0 * (total_load - old_load) / old_load) if old_load > 0 else None
+    tqr_avg = (float(pd.to_numeric(tqr_current["TQR"], errors="coerce").mean())
+               if not tqr_current.empty else float("nan"))
+    latest_tqr = (tqr_current.sort_values("Fecha").drop_duplicates("Jugador", keep="last")
+                  if not tqr_current.empty else tqr_current.copy())
+    doms_alerts = (int((pd.to_numeric(latest_tqr["DOMS"], errors="coerce") >= 3).sum())
+                   if not latest_tqr.empty else None)
+
+    daily_dates = pd.date_range(start, end_date, freq="D")
+    if rpe_current.empty:
+        daily_values = pd.Series(0.0, index=daily_dates)
+    else:
+        per_day = rpe_current.groupby(rpe_current["Fecha"].dt.normalize())["Carga"].sum()
+        daily_values = per_day.reindex(daily_dates, fill_value=0.0).astype(float)
+    daily = pd.DataFrame({"Día": daily_dates, "Carga": daily_values.values})
+
+    planned = (sessions[(sessions["Fecha"] >= start.isoformat()) &
+                        (sessions["Fecha"] <= end_date.isoformat())].sort_values("Fecha")
+               if sessions_available and not sessions.empty else sessions.iloc[0:0].copy())
+    expected_rpe = sent_rpe = expected_tqr = sent_tqr = 0
+    events = []
+    for _, session in planned.iterrows():
+        expected = session_expected(session, players)
+        wanted = {normalized_name(name) for name in expected}
+        rpe_matches = session_records(rpe, sessions, session)
+        tqr_matches = session_records(tqr, sessions, session)
+        rpe_names = ({normalized_name(name) for name in rpe_matches["Jugador"]} & wanted
+                     if not rpe_matches.empty else set())
+        tqr_names = ({normalized_name(name) for name in tqr_matches["Jugador"]} & wanted
+                     if not tqr_matches.empty else set())
+        expected_rpe += len(expected)
+        expected_tqr += len(expected)
+        sent_rpe += len(rpe_names)
+        sent_tqr += len(tqr_names)
+        events.append({
+            "Fecha": session["Fecha"],
+            "Sesión": str(session["Etiqueta"] or session["Tipo"] or "Entrenamiento"),
+            "Tipo": str(session["Tipo"]),
+            "Esperados": len(expected),
+            "RPE": f"{len(rpe_names)}/{len(expected)}",
+            "TQR": f"{len(tqr_names)}/{len(expected)}",
+        })
+    cmj_current = in_window(cmj, beginning, ending) if cmj_available else cmj.iloc[0:0].copy()
+    if not cmj_current.empty:
+        cmj_current = cmj_current[cmj_current["Jugador"].map(normalized_name).isin(active)].copy()
+
+    return {
+        "start": start, "end": end_date, "days": days,
+        "players_total": len(players), "rpe_count": len(rpe_current),
+        "rpe_players": int(rpe_current["Jugador"].map(normalized_name).nunique()) if not rpe_current.empty else 0,
+        "tqr_count": len(tqr_current),
+        "tqr_players": int(tqr_current["Jugador"].map(normalized_name).nunique()) if not tqr_current.empty else 0,
+        "load": total_load, "load_previous": old_load, "load_change_pct": change_pct,
+        "mean_tqr": tqr_avg, "doms_alerts": doms_alerts,
+        "sessions_available": sessions_available,
+        "sessions_count": len(planned), "events": events,
+        "rpe_expected": expected_rpe, "rpe_sent": sent_rpe,
+        "tqr_expected": expected_tqr, "tqr_sent": sent_tqr,
+        "rpe_coverage": (sent_rpe / expected_rpe * 100.0) if expected_rpe else None,
+        "tqr_coverage": (sent_tqr / expected_tqr * 100.0) if expected_tqr else None,
+        "cmj_available": cmj_available,
+        "cmj_count": len(cmj_current),
+        "cmj_players": (int(cmj_current["Jugador"].map(normalized_name).nunique())
+                        if not cmj_current.empty else 0),
+        "daily": daily,
+    }
+
+
+def create_director_pdf(summary: dict) -> bytes:
+    """PDF de seguimiento agregado, exclusivo para dirección deportiva.
+
+    No incluye nombres de futbolistas, comentarios de salud ni exportaciones
+    individuales. Se genera en memoria; no se guarda en el servidor.
+    """
+    from io import BytesIO
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether, Flowable
+
+    buf = BytesIO()
+    red = colors.HexColor("#a71930")
+    ink = colors.HexColor("#352127")
+    muted = colors.HexColor("#786d72")
+    pale = colors.HexColor("#f9f0f2")
+    line = colors.HexColor("#eadde0")
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="DirectorTitle", fontName="Helvetica-Bold", fontSize=20,
+                              leading=25, textColor=ink, spaceAfter=8))
+    styles.add(ParagraphStyle(name="DirectorSub", fontName="Helvetica", fontSize=10,
+                              leading=15, textColor=muted, spaceAfter=10))
+    styles.add(ParagraphStyle(name="DirectorHead", fontName="Helvetica-Bold", fontSize=11,
+                              leading=15, textColor=red, spaceBefore=13, spaceAfter=7, keepWithNext=1))
+    styles.add(ParagraphStyle(name="DirectorBody", fontName="Helvetica", fontSize=9.0,
+                              leading=13, textColor=ink, spaceAfter=7))
+    styles.add(ParagraphStyle(name="DirectorCell", fontName="Helvetica", fontSize=8.2,
+                              leading=11, textColor=ink))
+    styles.add(ParagraphStyle(name="DirectorCellHead", fontName="Helvetica-Bold", fontSize=8,
+                              leading=10, textColor=colors.white))
+    styles.add(ParagraphStyle(name="DirectorValue", fontName="Helvetica-Bold", fontSize=14,
+                              leading=18, textColor=ink, alignment=TA_CENTER))
+    styles.add(ParagraphStyle(name="DirectorLabel", fontName="Helvetica", fontSize=8,
+                              leading=12, textColor=muted, alignment=TA_CENTER))
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=24*mm,
+                            bottomMargin=19*mm, leftMargin=19*mm, rightMargin=19*mm,
+                            title=f"Resumen de dirección deportiva - {CLUB}",
+                            author="UCD La Cañada Atlético")
+    width = A4[0] - 38*mm
+    def p(value, style="DirectorCell"):
+        return Paragraph(escape(str(value)), styles[style])
+    def fmt_pct(val):
+        return f"{val:.0f}%" if val is not None else "N/D"
+    def fmt_delta(val):
+        return f"{val:+.1f}%" if val is not None else "N/D"
+    def fmt_tqr(val):
+        return f"{val:.1f}/9" if pd.notna(val) else "N/D"
+    def footer(canvas, document):
+        canvas.saveState()
+        canvas.setFillColor(red)
+        canvas.rect(0, A4[1] - 8*mm, A4[0], 8*mm, stroke=0, fill=1)
+        canvas.setStrokeColor(line)
+        canvas.line(19*mm, 16*mm, A4[0] - 19*mm, 16*mm)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(muted)
+        canvas.drawString(19*mm, 11*mm, "Dirección deportiva | Resumen agregado de seguimiento")
+        canvas.drawRightString(A4[0]-19*mm, 11*mm, f"Página {document.page}")
+        canvas.restoreState()
+
+    story = [
+        p(CLUB.upper(), "DirectorHead"),
+        Paragraph("Resumen de dirección deportiva", styles["DirectorTitle"]),
+        Paragraph(f"Período: {summary['start']:%d/%m/%Y} a {summary['end']:%d/%m/%Y}"
+                  f"  |  {summary['days']} días  |  Fecha de generación: {date.today():%d/%m/%Y}",
+                  styles["DirectorSub"]),
+    ]
+
+    def stat_card(value, label):
+        return [p(value,"DirectorValue"),p(label,"DirectorLabel")]
+    cards = Table([[
+        stat_card(summary["players_total"], "Plantilla activa"),
+        stat_card(summary["sessions_count"] if summary["sessions_available"] else "N/D", "Sesiones planificadas"),
+        stat_card(f"{summary['load']:,.0f}", "Carga RPE registrada (UA)"),
+        stat_card(summary["rpe_players"], "Jugadores con RPE"),
+    ]], colWidths=[width/4]*4)
+    cards.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,-1), pale),
+        ("BOX", (0,0),(-1,-1), 0.5, line),
+        ("INNERGRID", (0,0),(-1,-1), 0.5,line),
+        ("TOPPADDING",(0,0),(-1,-1),10),
+        ("BOTTOMPADDING",(0,0),(-1,-1),9),
+        ("VALIGN",(0,0),(-1,-1),"TOP"),
+    ]))
+    story.extend([cards,Spacer(1,6*mm),p("Actividad del período", "DirectorHead")])
+
+    overview = [
+        ("RPE registrados", str(summary["rpe_count"])),
+        ("TQR registrados", str(summary["tqr_count"])),
+        ("Futbolistas con TQR", str(summary["tqr_players"])),
+        ("TQR medio registrado", fmt_tqr(summary["mean_tqr"])),
+        ("Avisos DOMS (>= 3)", str(summary["doms_alerts"]) if summary["doms_alerts"] is not None else "N/D"),
+        ("Variación de carga vs. período anterior", fmt_delta(summary["load_change_pct"])),
+        ("CMJ registrados", str(summary["cmj_count"]) if summary["cmj_available"] else "N/D"),
+        ("Futbolistas con CMJ", str(summary["cmj_players"]) if summary["cmj_available"] else "N/D"),
+    ]
+    def kv_table(pairs):
+        rows = [[p(k),p(v)] for k,v in pairs]
+        tbl = Table(rows, colWidths=[width*0.68,width*0.32],hAlign="LEFT")
+        tbl.setStyle(TableStyle([
+            ("ROWBACKGROUNDS",(0,0),(-1,-1),[colors.white,pale]),
+            ("LINEBELOW",(0,0),(-1,-1),0.3,line),
+            ("TOPPADDING",(0,0),(-1,-1),6), ("BOTTOMPADDING",(0,0),(-1,-1),6),
+            ("LEFTPADDING",(0,0),(-1,-1),9),
+        ]))
+        return tbl
+    story.append(kv_table(overview))
+    story.append(p("Participación en sesiones planificadas", "DirectorHead"))
+    if summary["sessions_count"] > 0:
+        story.append(kv_table([
+            ("RPE recibidos / esperados", f"{summary['rpe_sent']}/{summary['rpe_expected']}   ({fmt_pct(summary['rpe_coverage'])})"),
+            ("TQR recibidos / esperados", f"{summary['tqr_sent']}/{summary['tqr_expected']}   ({fmt_pct(summary['tqr_coverage'])})"),
+        ]))
+    else:
+        story.append(p("Sin sesiones planificadas disponibles en el período: no se calcula el porcentaje de respuesta.","DirectorBody"))
+
+    class LoadChart(Flowable):
+        def __init__(self, daily, chart_width):
+            Flowable.__init__(self)
+            self.values = daily["Carga"].tolist()
+            self.labels = daily["Día"].tolist()
+            self.width = chart_width
+            self.height = 65*mm
+        def draw(self):
+            canv = self.canv
+            w,h=self.width,self.height
+            l=28; r=12; bottom=26; top=10
+            plot_w=w-l-r; plot_h=h-bottom-top
+            vmax = max(1.0, max(self.values, default=0.0))
+            canv.setStrokeColor(line)
+            canv.line(l,bottom,l,bottom+plot_h)
+            canv.line(l,bottom,l+plot_w,bottom)
+            n = max(1,len(self.values))
+            gap = max(1.0, 0.18*plot_w/n)
+            bar_w = max(1.6,plot_w/n-gap)
+            for i,(label,v) in enumerate(zip(self.labels,self.values)):
+                bar_h = max(0, (v/vmax)*plot_h)
+                x=l+i*plot_w/n+gap/2
+                canv.setFillColor(red)
+                canv.rect(x,bottom,bar_w,bar_h,stroke=0,fill=1)
+                if n<=10 or i % max(1,(n+6)//7)==0:
+                    canv.setFillColor(muted)
+                    canv.setFont("Helvetica",6.4)
+                    canv.drawCentredString(x+bar_w/2,bottom-12,label.strftime("%d/%m"))
+            canv.setFillColor(muted)
+            canv.setFont("Helvetica",8)
+            canv.drawString(0,bottom+plot_h-2, f"{vmax:,.0f}")
+            canv.drawString(0,bottom+1,"0")
+    story.extend([p("Distribución diaria de carga RPE registrada (UA)","DirectorHead"),
+                  LoadChart(summary["daily"],width)])
+
+    story.append(p("Planificación del período", "DirectorHead"))
+    if summary["events"]:
+        headings = ["Fecha","Sesión","Tipo","Esperados","RPE","TQR"]
+        rows = [[p(h,"DirectorCellHead") for h in headings]]
+        for entry in summary["events"][:20]:
+            rows.append([p(pd.Timestamp(entry["Fecha"]).strftime("%d/%m")),
+                         p(entry["Sesión"][:42]),p(entry["Tipo"][:35]),
+                         p(entry["Esperados"]),p(entry["RPE"]),p(entry["TQR"])])
+        tbl = Table(rows, colWidths=[width*x for x in [.12,.22,.28,.14,.12,.12]],repeatRows=1, hAlign="LEFT")
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND",(0,0),(-1,0),red),
+            ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,pale]),
+            ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+            ("BOX",(0,0),(-1,-1),.4,line),
+            ("INNERGRID",(0,0),(-1,-1),.25,line),
+            ("TOPPADDING",(0,0),(-1,-1),6), ("BOTTOMPADDING",(0,0),(-1,-1),6),
+        ]))
+        story.append(tbl)
+        if len(summary["events"])>20:
+            story.append(p("Tabla limitada a las primeras 20 sesiones del período.", "DirectorBody"))
+    else:
+        story.append(p("No constan sesiones planificadas para el período o la hoja no está disponible.","DirectorBody"))
+    story.extend([
+        Spacer(1,5*mm),
+        p("Notas de interpretación", "DirectorHead"),
+        p("Los valores reflejan respuestas y cargas REGISTRADAS, no asistencia confirmada ni descanso en días sin respuesta. "
+          "El denominador de participación procede de los futbolistas esperados definidos en la planificación. "
+          "Los registros anteriores sin ID de sesión solo se vinculan por fecha si hay una única sesión ese día. "
+          "El aviso DOMS identifica respuestas con valor 3 o superior y no equivale a diagnóstico.","DirectorBody"),
+        p("Origen: cuestionarios TQR/RPE y planificación del club en Google Sheets. La publicación CSV y la caché "
+          "pueden retrasar la actualización de los datos. Documento interno de consulta; sin observaciones "
+          "personales ni fichas individuales.","DirectorBody"),
+    ])
+    doc.build(story,onFirstPage=footer,onLaterPages=footer)
+    return buf.getvalue()
+
+
+def director_portal() -> None:
+    """Acceso exclusivo de consulta. No muestra formularios ni menús de staff."""
+    show_brand(compact=True)
+    st.markdown('<div class="section-kicker">Dirección deportiva</div>', unsafe_allow_html=True)
+    st.title("Resumen del primer equipo")
+    st.caption(f"{CLUB} · Usuario: {st.session_state['user']} · {APP_VERSION}")
+    with st.sidebar:
+        st.markdown("### 🔴 Dirección deportiva")
+        st.caption("Resumen ejecutivo · solo lectura")
+        days = st.selectbox("Período", [7,14,28], index=0, format_func=lambda d:f"Últimos {d} días")
+        end_date = st.date_input("Fecha de referencia",value=date.today(),key="director_reference_date")
+        if st.button("Actualizar datos",use_container_width=True,key="director_refresh"):
+            load_data.clear()
+            st.rerun()
+        st.button("Cerrar sesión",on_click=logout,use_container_width=True)
+    try:
+        tqr = normalize_tqr(load_data(CSV_TQR_URL))
+        rpe = normalize_rpe(load_data(CSV_RPE_URL))
+    except Exception as exc:
+        st.error("No se pueden obtener los registros de Google Sheets para el resumen.")
+        st.caption(f"Detalle técnico: {exc}")
+        return
+    players = sorted(set(ROSTER))
+    sessions, sessions_ready, sessions_error = get_planned_sessions()
+    cmj, cmj_ready, cmj_error = get_cmj_records()
+    summary = build_director_summary(tqr,rpe,sessions,cmj,players,end_date,days,
+                                     sessions_ready,cmj_ready)
+    st.caption(f"Del {summary['start']:%d/%m/%Y} al {summary['end']:%d/%m/%Y} ·"
+               " Datos registrados, sujetos a actualización de Google Sheets")
+    if sessions_error:
+        st.warning("La planificación no está accesible. Los indicadores de participación no pueden calcularse.")
+    if cmj_error:
+        st.caption("Mediciones CMJ no disponibles para este resumen.")
+
+    a,b,c,d=st.columns(4)
+    a.metric("Plantilla activa",summary["players_total"])
+    b.metric("Sesiones planificadas", summary["sessions_count"] if sessions_ready else "N/D")
+    c.metric("Carga RPE registrada",f"{summary['load']:,.0f} UA")
+    d.metric("Jugadores con RPE",summary["rpe_players"])
+    a,b,c,d=st.columns(4)
+    a.metric("Respuestas RPE",summary["rpe_count"])
+    b.metric("Respuestas TQR",summary["tqr_count"])
+    c.metric("TQR medio",f"{summary['mean_tqr']:.1f}/9" if pd.notna(summary["mean_tqr"]) else "N/D")
+    d.metric("Avisos DOMS >= 3",summary["doms_alerts"] if summary["doms_alerts"] is not None else "N/D")
+
+    st.markdown("### Participación en las sesiones")
+    left,right=st.columns(2)
+    with left:
+        label = f"{summary['rpe_coverage']:.0f}%" if summary["rpe_coverage"] is not None else "N/D"
+        st.metric("Cumplimiento RPE",label)
+        if summary["rpe_expected"]:
+            st.progress(summary["rpe_sent"]/summary["rpe_expected"],text=f"{summary['rpe_sent']} de {summary['rpe_expected']} respuestas esperadas")
+    with right:
+        label = f"{summary['tqr_coverage']:.0f}%" if summary["tqr_coverage"] is not None else "N/D"
+        st.metric("Cumplimiento TQR",label)
+        if summary["tqr_expected"]:
+            st.progress(summary["tqr_sent"]/summary["tqr_expected"],text=f"{summary['tqr_sent']} de {summary['tqr_expected']} respuestas esperadas")
+    st.caption("Participación = respuestas recibidas / respuestas esperadas según la planificación; no mide asistencia presencial.")
+
+    st.markdown("### Evolución de la actividad")
+    left,right=st.columns([1.7,1])
+    with left:
+        st.plotly_chart(plot_daily(summary["daily"],f"Carga registrada · últimos {days} días",show_mean=False),
+                        use_container_width=True)
+    with right:
+        st.metric("Variación de carga vs. período anterior",
+                  f"{summary['load_change_pct']:+.1f}%" if summary["load_change_pct"] is not None else "N/D")
+        st.metric("CMJ realizados",summary["cmj_count"] if cmj_ready else "N/D")
+        st.metric("Futbolistas evaluados en CMJ",summary["cmj_players"] if cmj_ready else "N/D")
+        st.caption("Las cargas muestran registros recibidos; no se interpretan los días sin respuestas como descanso.")
+
+    st.markdown("### Sesiones y trabajo planificado")
+    if summary["events"]:
+        table=pd.DataFrame(summary["events"])
+        table["Fecha"] = pd.to_datetime(table["Fecha"]).dt.strftime("%d/%m/%Y")
+        st.dataframe(table,use_container_width=True,hide_index=True)
+    else:
+        st.info("No hay sesiones planificadas disponibles para las fechas seleccionadas.")
+    st.divider()
+    st.markdown("### Informe para dirección deportiva")
+    st.caption("El PDF contiene exclusivamente un resumen agregado de actividad, cargas y participación. "
+               "No incluye nombres, observaciones individuales ni datos sanitarios detallados.")
+    try:
+        pdf_data = create_director_pdf(summary)
+        st.download_button("Descargar resumen en PDF",data=pdf_data,
+                           file_name=f"Resumen_Direccion_Deportiva_{end_date:%Y%m%d}_{days}d.pdf",
+                           mime="application/pdf",use_container_width=True,type="primary")
+    except ImportError:
+        st.error("Falta instalar reportlab en requirements.txt para activar la descarga PDF.")
+    except Exception as exc:
+        st.error(f"No se ha podido generar el PDF: {exc}")
+
+
 def staff_portal() -> None:
     show_brand(compact=True)
     st.title("Panel de control · Rendimiento")
@@ -1437,7 +1839,13 @@ def staff_portal() -> None:
 init_state()
 if st.session_state["user"] is None:
     login()
+elif str(st.session_state["user"]).casefold() in get_directors():
+    # También convierte las sesiones antiguas de Nico que seguían con rol staff.
+    st.session_state["role"] = "director"
+    director_portal()
 elif st.session_state["role"] == "jugador":
     player_portal()
-else:
+elif st.session_state["role"] == "staff":
     staff_portal()
+else:
+    logout()
