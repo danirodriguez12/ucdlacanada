@@ -29,7 +29,7 @@ st.set_page_config(
 )
 
 CLUB = "UCD La Cañada Atlético"
-APP_VERSION = "7.0 · Dirección deportiva: resumen y PDF"
+APP_VERSION = "8.0 beta · Estructura del club y minutos de competición"
 CSV_TQR_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=0&single=true&output=csv"
 )
@@ -320,6 +320,9 @@ def normalize_tqr(df: pd.DataFrame) -> pd.DataFrame:
         out[target] = out[col].map(extract_scale) if col else pd.NA
     zone = find_col(out, "zona corporal")
     out["Zona"] = out[zone].fillna("").astype(str).str.strip() if zone else ""
+    for target in ["Temporada_ID", "Equipo_ID", "Jugador_ID"]:
+        src = find_col(out, target)
+        out[target] = out[src].fillna("").astype(str).str.strip() if src else ""
     return out.dropna(subset=["Fecha", "Jugador"]).sort_values("Fecha")
 
 
@@ -368,6 +371,9 @@ def normalize_rpe(df: pd.DataFrame) -> pd.DataFrame:
     out["Observaciones"] = out[obs_col].fillna("").astype(str) if obs_col else ""
     out = out.dropna(subset=["Fecha", "RPE", "Minutos"])
     out = out[out["Jugador"].ne("")]
+    for target in ["Temporada_ID", "Equipo_ID", "Jugador_ID"]:
+        src = find_col(out, target)
+        out[target] = out[src].fillna("").astype(str).str.strip() if src else ""
     return out.sort_values("Fecha")
 
 
@@ -434,7 +440,9 @@ def login() -> None:
             director = lookup.casefold() in get_directors()
             staff = lookup in get_staff()
             valid = lookup in users and users[lookup] == password
-            active = director or staff or is_active_player(lookup)
+            active = director or staff or is_active_player(lookup) or club_login_active(lookup)
+            if normalized_name(lookup) in REMOVED_KEYS and not (director or staff):
+                active = False
             if valid and active:
                 st.session_state["user"] = lookup if (director or staff) else canonical_player(lookup)
                 # El perfil director tiene prioridad, aunque esté en staff_users.
@@ -1442,12 +1450,879 @@ def create_director_pdf(summary: dict) -> bytes:
     return buf.getvalue()
 
 
+
+# ========================= MÓDULO MULTIEQUIPO V8 =========================
+"""Módulo V8 · Gestión multiequipo en Google Sheets privado.
+
+Se integra en la aplicación Streamlit V7 sin sustituir el sistema de TQR/RPE.
+Todas las tablas del club se leen/escriben a través de Apps Script V8.
+"""
+
+from datetime import date, datetime
+from uuid import uuid4
+import hashlib
+import os
+import unicodedata
+from typing import Any
+
+import pandas as pd
+import requests
+import streamlit as st
+import plotly.express as px
+
+CLUB_TABLE_SCHEMAS = {
+    "Club_Temporadas": ["Temporada_ID", "Nombre", "Fecha_inicio", "Fecha_fin", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_Equipos": ["Equipo_ID", "Nombre", "Categoria", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_EquipoTemporadas": ["EquipoTemporada_ID", "Temporada_ID", "Equipo_ID", "Categoria", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_Jugadores": ["Jugador_ID", "Usuario", "Nombre", "Apellidos", "Fecha_nacimiento", "Posicion", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_Inscripciones": ["Inscripcion_ID", "Temporada_ID", "Equipo_ID", "Jugador_ID", "Dorsal", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_Asignaciones": ["Asignacion_ID", "Usuario_PF", "Temporada_ID", "Equipo_ID", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_Partidos": ["Partido_ID", "Temporada_ID", "Equipo_ID", "Fecha", "Rival", "Competicion", "Condicion", "Estado", "Actualizado_en", "Request_ID"],
+    "Club_Minutos": ["Registro_ID", "Partido_ID", "Jugador_ID", "Minutos", "Titular", "Notas", "Registrado_por", "Actualizado_en", "Request_ID"],
+    "Club_Sesiones": ["ID_Sesion", "Temporada_ID", "Equipo_ID", "Fecha", "Tipo", "Etiqueta", "Rival", "Notas", "Esperados_ID", "Estado", "Actualizado_en", "Request_ID"],
+}
+CLUB_IDS = {
+    "Club_Temporadas": "Temporada_ID", "Club_Equipos": "Equipo_ID", "Club_Jugadores": "Jugador_ID",
+    "Club_EquipoTemporadas": "EquipoTemporada_ID", "Club_Inscripciones": "Inscripcion_ID", "Club_Asignaciones": "Asignacion_ID",
+    "Club_Partidos": "Partido_ID", "Club_Minutos": "Registro_ID", "Club_Sesiones": "ID_Sesion",
+}
+
+
+def _club_secret(name: str) -> str:
+    try:
+        val = st.secrets.get(name, "")
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    return str(os.getenv(name, "") or "").strip()
+
+
+def club_ready() -> bool:
+    return bool(_club_secret("CLUB_API_URL") and _club_secret("CLUB_API_TOKEN"))
+
+
+def club_api(action: str, sheet: str = "", values: dict | None = None, rows: list | None = None) -> dict:
+    endpoint = _club_secret("CLUB_API_URL")
+    token = _club_secret("CLUB_API_TOKEN")
+    if not endpoint or not token:
+        raise RuntimeError("Faltan CLUB_API_URL o CLUB_API_TOKEN en Streamlit Secrets.")
+    payload = {"action": action, "token": token}
+    if sheet:
+        payload["sheet"] = sheet
+    if values is not None:
+        payload["values"] = values
+    if rows is not None:
+        payload["rows"] = rows
+    result = requests.post(endpoint, json=payload, timeout=30)
+    result.raise_for_status()
+    try:
+        data = result.json()
+    except ValueError as exc:
+        raise RuntimeError("La API privada no devolvió JSON; revisa el despliegue de Apps Script.") from exc
+    if not isinstance(data, dict) or data.get("status") != "success":
+        raise RuntimeError(str(data.get("message", "No se pudo completar la operación.")) if isinstance(data, dict)
+                           else "Respuesta no válida de la API privada.")
+    return data
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def club_read_all() -> dict[str, pd.DataFrame]:
+    raw = club_api("read").get("sheets", {})
+    data = {}
+    for sheet, columns in CLUB_TABLE_SCHEMAS.items():
+        entries = raw.get(sheet, [])
+        if not isinstance(entries, list):
+            entries = []
+        df = pd.DataFrame(entries)
+        for col in columns:
+            if col not in df:
+                df[col] = ""
+        data[sheet] = df[columns].fillna("").astype(str)
+    return data
+
+
+def club_current(tables: dict[str, pd.DataFrame], name: str, active_only: bool = True) -> pd.DataFrame:
+    """Último evento por identificador, sin eliminar su historia en Google Sheets."""
+    columns = CLUB_TABLE_SCHEMAS[name]
+    df = tables.get(name, pd.DataFrame(columns=columns))
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+    key = CLUB_IDS[name]
+    out = df[df[key].astype(str).str.strip().ne("")].drop_duplicates(key, keep="last").copy()
+    if active_only and name not in {"Club_Temporadas", "Club_Equipos"}:
+        out = out[out["Estado"].str.casefold().eq("activa") | out["Estado"].str.casefold().eq("activo")].copy() if "Estado" in out.columns else out
+    return out.reset_index(drop=True)
+
+
+def club_submit(table: str, fields: dict, key: str) -> bool:
+    """Request_ID estable tras respuestas ambiguas; el servidor lo hace idempotente."""
+    if table not in CLUB_TABLE_SCHEMAS:
+        st.error("Tabla no autorizada")
+        return False
+    request_key = "club_pending_request_" + key
+    request_id = st.session_state.setdefault(request_key, uuid4().hex)
+    payload = dict(fields)
+    payload["Actualizado_en"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload["Request_ID"] = request_id
+    try:
+        response = club_api("append", table, values=payload)
+        st.session_state.pop(request_key, None)
+        club_read_all.clear()
+        st.success("Guardado confirmado en Google Sheets" + (" (envío previamente registrado)." if response.get("duplicate") else "."))
+        return True
+    except Exception as exc:
+        st.error(f"No se puede confirmar el guardado: {exc}")
+        st.warning("No repitas la operación sin comprobar Google Sheets. La misma solicitud conserva su identificador para evitar duplicados.")
+        return False
+
+
+def club_batch(table: str, payload: list[dict], key: str) -> bool:
+    pending = "club_pending_request_" + key
+    base_id = st.session_state.setdefault(pending, uuid4().hex)
+    rows = []
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for i, record in enumerate(payload):
+        row = dict(record)
+        row["Actualizado_en"] = now
+        row["Request_ID"] = f"{base_id}-{i}"
+        rows.append(row)
+    try:
+        result = club_api("bulk_append", table, rows=rows)
+        st.session_state.pop(pending, None)
+        club_read_all.clear()
+        st.success(f"Operación completada: {result.get('created', 0)} altas nuevas.")
+        return True
+    except Exception as exc:
+        st.error(f"Resultado no confirmado: {exc}. Comprueba la pestaña antes de repetir.")
+        return False
+
+
+def _name(value: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", str(value or "").strip().casefold()) if not unicodedata.combining(c))
+
+
+def club_supervisors() -> set[str]:
+    """Acceso para estructura y altas. No incluye dirección deportiva por defecto."""
+    try:
+        users = st.secrets.get("club_admin_users", ["Danirodriguez", "Manuelcarminati"])
+    except Exception:
+        users = ["Danirodriguez", "Manuelcarminati"]
+    if isinstance(users, str):
+        users = [users]
+    return {_name(u) for u in users}
+
+
+def _table_labels(rows: pd.DataFrame, ident: str, label: str) -> dict[str, str]:
+    return {str(r[ident]): str(r[label]) for _, r in rows.iterrows()}
+
+
+def club_accessible_teams(tables: dict, username: str, season_id: str, director: bool = False) -> list[str]:
+    teams = club_current(tables, "Club_Equipos")
+    all_ids = teams["Equipo_ID"].tolist()
+    if director or _name(username) in club_supervisors():
+        return all_ids
+    links = club_current(tables, "Club_Asignaciones")
+    if links.empty:
+        return []
+    matches = links[(links["Usuario_PF"].map(_name) == _name(username)) & (links["Temporada_ID"] == season_id)]
+    return [tid for tid in all_ids if tid in set(matches["Equipo_ID"])]
+
+
+def _latest_season(seasons: pd.DataFrame) -> str | None:
+    if seasons.empty:
+        return None
+    sorted_seasons = seasons.sort_values("Fecha_inicio", ascending=False)
+    return str(sorted_seasons.iloc[0]["Temporada_ID"])
+
+
+def _record_info(tables: dict) -> dict:
+    # La consulta global conserva temporadas, jugadores y partidos históricos
+    # aunque hayan sido cerrados/archivados. Los permisos sí requieren vigencia.
+    state = {name: club_current(tables, name, active_only=(name in {"Club_Asignaciones", "Club_Sesiones"}))
+             for name in CLUB_TABLE_SCHEMAS}
+    state["Club_Minutos"] = club_current(tables, "Club_Minutos", active_only=False)
+    return state
+
+
+def club_summary_view(tables: dict, username: str, is_director: bool = False) -> None:
+    state = _record_info(tables)
+    seasons = state["Club_Temporadas"]
+    teams = state["Club_Equipos"]
+    players = state["Club_Jugadores"]
+    memberships = state["Club_Inscripciones"]
+    matches = state["Club_Partidos"]
+    minutes = state["Club_Minutos"]
+    st.markdown("### Visión global · equipos y competición" if is_director else "### Seguimiento por equipo y temporada")
+    if seasons.empty or teams.empty:
+        st.info("Primero hay que crear una temporada y los equipos. Los históricos existentes no se borran.")
+        return
+    slabels = _table_labels(seasons, "Temporada_ID", "Nombre")
+    tlabels = {str(r["Equipo_ID"]): f"{r['Nombre']} · {r['Categoria']}" for _, r in teams.iterrows()}
+    a,b = st.columns(2)
+    with a:
+        selected_season = st.selectbox("Temporada", seasons["Temporada_ID"].tolist(),
+                                       format_func=lambda x: slabels.get(x,x), key="club_view_season")
+    categories = club_current(tables, "Club_EquipoTemporadas", active_only=False)
+    categories = categories[categories["Temporada_ID"] == selected_season] if not categories.empty else categories
+    team_cats = dict(zip(categories["Equipo_ID"], categories["Categoria"])) if not categories.empty else {}
+    tlabels = {str(r["Equipo_ID"]): f"{r['Nombre']} · {team_cats.get(r['Equipo_ID'], r['Categoria'])}" for _, r in teams.iterrows()}
+    available = club_accessible_teams(tables, username, selected_season, is_director)
+    with b:
+        opts = (["*"] if is_director or _name(username) in club_supervisors() else []) + available
+        opts = list(dict.fromkeys(opts))
+        if not opts:
+            st.warning("Tu usuario aún no tiene equipos asignados para esta temporada.")
+            return
+        selected_team = st.selectbox("Equipo", opts, format_func=lambda x: "Todos los equipos" if x=="*" else tlabels.get(x,x), key="club_view_team")
+    mem = memberships[memberships["Temporada_ID"].eq(selected_season)]
+    mat = matches[matches["Temporada_ID"].eq(selected_season)]
+    if selected_team != "*":
+        mem = mem[mem["Equipo_ID"].eq(selected_team)]
+        mat = mat[mat["Equipo_ID"].eq(selected_team)]
+    allowed = set(mat["Partido_ID"])
+    mini = minutes[minutes["Partido_ID"].isin(allowed)].copy()
+    mini["Minutos"] = pd.to_numeric(mini["Minutos"], errors="coerce").fillna(0.0)
+    c1,c2,c3,c4=st.columns(4)
+    c1.metric("Futbolistas inscritos", mem["Jugador_ID"].nunique())
+    c2.metric("Partidos registrados", len(mat))
+    c3.metric("Minutos-jugador anotados", f"{mini['Minutos'].sum():,.0f}")
+    c4.metric("Registros de participación", len(mini))
+    st.caption("Los minutos corresponden a competición, no a duración RPE. Un partido sin registros no equivale a cero minutos.")
+    if not mini.empty:
+        labels = {str(r["Jugador_ID"]): (str(r["Nombre"]) + " " + str(r["Apellidos"])).strip() or str(r["Usuario"])
+                  for _, r in players.iterrows()}
+        grouped = mini.groupby("Jugador_ID", as_index=False).agg(Minutos=("Minutos","sum"),Partidos=("Partido_ID","nunique"))
+        grouped["Jugador"] = grouped["Jugador_ID"].map(lambda x: labels.get(x,x))
+        grouped = grouped.sort_values("Minutos", ascending=False)
+        st.dataframe(grouped[["Jugador","Partidos","Minutos"]],hide_index=True,use_container_width=True)
+        fig = px.bar(grouped.head(20).sort_values("Minutos"), x="Minutos", y="Jugador", orientation="h",
+                     color_discrete_sequence=["#c81f32"], title="Minutos de competición acumulados")
+        fig.update_layout(height=max(340, 23 * min(len(grouped),20) + 140))
+        st.plotly_chart(fig,use_container_width=True)
+    if is_director and not matches.empty:
+        st.markdown("**Calendario de partidos**")
+        preview = mat[["Fecha","Rival","Competicion","Condicion","Equipo_ID"]].copy()
+        preview["Equipo"] = preview["Equipo_ID"].map(tlabels)
+        st.dataframe(preview[["Fecha","Equipo","Rival","Competicion","Condicion"]].sort_values("Fecha",ascending=False),
+                     hide_index=True,use_container_width=True)
+    if is_director:
+        st.markdown("**Informe de equipos y minutos**")
+        st.caption("PDF global de competición; no contiene notas ni datos de bienestar individuales.")
+        try:
+            shown_teams=teams[teams["Equipo_ID"].isin(set(mat["Equipo_ID"]))] if selected_team=="*" else teams[teams["Equipo_ID"]==selected_team]
+            pdf=club_global_pdf(slabels.get(selected_season,selected_season),shown_teams,mat,mini)
+            st.download_button("Descargar informe global en PDF",data=pdf,
+                               file_name=f"Resumen_Club_{selected_season}.pdf",mime="application/pdf",use_container_width=True)
+        except ImportError:
+            st.error("Instala reportlab en requirements.txt para generar el PDF.")
+        except Exception as exc:
+            st.error(f"No se pudo generar el PDF: {exc}")
+
+
+def club_manage_portal(tables: dict, roster: list[str], username: str) -> None:
+    if _name(username) not in club_supervisors():
+        st.error("Solo los responsables autorizados pueden crear temporadas, equipos o fichas.")
+        return
+    state = _record_info(tables)
+    seasons, teams, players, memberships, assignments = [state[t] for t in
+         ["Club_Temporadas","Club_Equipos","Club_Jugadores","Club_Inscripciones","Club_Asignaciones"]]
+    st.subheader("Organización del club")
+    st.caption("Alta y modificaciones desde la web, con histórico acumulativo en Google Sheets. No se eliminan temporadas anteriores.")
+    tabs = st.tabs(["Temporadas", "Equipos / categorías", "Jugadores", "Inscripciones", "Asignar PF"])
+    with tabs[0]:
+        if not seasons.empty:
+            st.dataframe(seasons[["Nombre","Fecha_inicio","Fecha_fin","Estado"]],hide_index=True,use_container_width=True)
+        with st.form("club_new_season"):
+            name=st.text_input("Nombre de la temporada",placeholder="Ej. 2027/28")
+            a,b=st.columns(2)
+            with a: start=st.date_input("Inicio",value=date.today(),key="season_start")
+            with b: end=st.date_input("Fin",value=date(date.today().year+1,6,30),key="season_end")
+            submit=st.form_submit_button("Añadir temporada")
+        if submit:
+            if not name.strip() or end<start:
+                st.error("Introduce un nombre y un intervalo válido.")
+            elif name.strip().casefold() in set(seasons["Nombre"].str.casefold()):
+                st.warning("La temporada ya existe; no se ha duplicado.")
+            else:
+                club_submit("Club_Temporadas",{"Temporada_ID":"T-"+uuid4().hex[:12],"Nombre":name.strip(),
+                    "Fecha_inicio":start.isoformat(),"Fecha_fin":end.isoformat(),"Estado":"Activa"},"season_new")
+        if not seasons.empty:
+            with st.expander("Cerrar una temporada anterior (conservar histórico)"):
+                c_sid=st.selectbox("Temporada a cerrar",seasons["Temporada_ID"].tolist(),
+                                  format_func=lambda x:_table_labels(seasons,"Temporada_ID","Nombre").get(x,x))
+                if st.button("Confirmar cierre de temporada",key="club_close_season"):
+                    current=seasons[seasons["Temporada_ID"]==c_sid].iloc[0].to_dict()
+                    club_submit("Club_Temporadas",{"Temporada_ID":c_sid,"Nombre":current["Nombre"],
+                        "Fecha_inicio":current["Fecha_inicio"],"Fecha_fin":current["Fecha_fin"],
+                        "Estado":"Cerrada"},"season_close_"+c_sid)
+    with tabs[1]:
+        if not teams.empty:
+            st.dataframe(teams[["Nombre","Categoria","Estado"]],hide_index=True,use_container_width=True)
+        with st.form("club_new_team"):
+            team_name=st.text_input("Nombre del equipo",placeholder="Primer equipo, Equipo B, Juvenil…")
+            category=st.text_input("Categoría / competición",placeholder="Categoría del equipo")
+            submit_team=st.form_submit_button("Crear equipo")
+        if submit_team:
+            if not team_name.strip(): st.error("Indica el nombre del equipo.")
+            elif team_name.strip().casefold() in set(teams["Nombre"].str.casefold()): st.warning("El equipo ya está creado.")
+            else:
+                club_submit("Club_Equipos",{"Equipo_ID":"E-"+uuid4().hex[:12],"Nombre":team_name.strip(),
+                    "Categoria":category.strip(),"Estado":"Activo"},"team_new")
+        if not seasons.empty and not teams.empty:
+            st.markdown("**Categoría deportiva por temporada**")
+            previous = club_current(tables,"Club_EquipoTemporadas",active_only=False)
+            with st.form("team_season_category"):
+                c_season=st.selectbox("Temporada",seasons["Temporada_ID"].tolist(),
+                                       format_func=lambda x:_table_labels(seasons,"Temporada_ID","Nombre").get(x,x),key="cat_season")
+                c_team=st.selectbox("Equipo",teams["Equipo_ID"].tolist(),
+                                     format_func=lambda x:_table_labels(teams,"Equipo_ID","Nombre").get(x,x),key="cat_team")
+                c_cat=st.text_input("Categoría de ese equipo en esa temporada",placeholder="Ej. Juvenil Nacional")
+                c_save=st.form_submit_button("Guardar categoría de temporada")
+            if c_save:
+                if not c_cat.strip(): st.error("Introduce una categoría.")
+                else:
+                    stable_key="ET-"+hashlib.sha256(f"{c_season}|{c_team}".encode()).hexdigest()[:18]
+                    club_submit("Club_EquipoTemporadas",{"EquipoTemporada_ID":stable_key,
+                         "Temporada_ID":c_season,"Equipo_ID":c_team,"Categoria":c_cat.strip(),"Estado":"Activa"},"cat_"+stable_key)
+            if not previous.empty:
+                st.dataframe(previous[["Temporada_ID","Equipo_ID","Categoria","Estado"]],hide_index=True,use_container_width=True)
+    with tabs[2]:
+        if not players.empty:
+            st.dataframe(players[["Usuario","Nombre","Apellidos","Fecha_nacimiento","Posicion"]],hide_index=True,use_container_width=True)
+        with st.form("club_new_player"):
+            user=st.text_input("Usuario estable del futbolista",placeholder="Ej. jugador_123")
+            first,last=st.columns(2)
+            with first: first_name=st.text_input("Nombre")
+            with last: last_name=st.text_input("Apellidos")
+            birth=st.text_input("Fecha de nacimiento (AAAA-MM-DD)",placeholder="Opcional")
+            pos=st.text_input("Posición",placeholder="Opcional")
+            add_player=st.form_submit_button("Dar de alta al futbolista")
+        if add_player:
+            if not user.strip() or not first_name.strip():
+                st.error("Usuario y nombre son obligatorios.")
+            elif _name(user) in {_name(x) for x in players["Usuario"]}:
+                st.warning("Este usuario ya tiene ficha: utiliza su identificador existente.")
+            elif birth.strip() and (pd.isna(pd.to_datetime(birth,errors="coerce")) or not birth.strip().startswith(("19","20"))):
+                st.error("La fecha debe tener formato AAAA-MM-DD.")
+            else:
+                club_submit("Club_Jugadores",{"Jugador_ID":"J-"+uuid4().hex[:12],"Usuario":user.strip(),
+                    "Nombre":first_name.strip(),"Apellidos":last_name.strip(),"Fecha_nacimiento":birth.strip(),
+                    "Posicion":pos.strip(),"Estado":"Activo"},"player_new")
+        if True:
+            with st.expander("Incorporar al catálogo los usuarios activos del primer equipo"):
+                existing={_name(u) for u in players["Usuario"]}
+                missing=[u for u in roster if _name(u) not in existing]
+                st.caption(f"Jugadores pendientes de importar: {len(missing)}. Solo crea fichas; no modifica contraseñas.")
+                if missing and st.button("Importar fichas pendientes"):
+                    records=[{"Jugador_ID":"J-"+uuid4().hex[:12],"Usuario":u,"Nombre":u,
+                              "Apellidos":"","Fecha_nacimiento":"","Posicion":"","Estado":"Activo"} for u in missing]
+                    club_batch("Club_Jugadores", records, "roster_initial")
+    if seasons.empty or teams.empty or players.empty:
+        st.info("Crea una temporada, un equipo y fichas de jugadores antes de dar de alta inscripciones o asignaciones.")
+        return
+    slabels = _table_labels(seasons,"Temporada_ID","Nombre")
+    tlabels = _table_labels(teams,"Equipo_ID","Nombre")
+    plabels = {r["Jugador_ID"]:(f"{r['Nombre']} {r['Apellidos']}").strip() for _,r in players.iterrows()}
+    with tabs[3]:
+        st.dataframe(memberships[["Temporada_ID","Equipo_ID","Jugador_ID","Dorsal","Estado"]],use_container_width=True,hide_index=True)
+        with st.form("club_enroll"):
+            sid=st.selectbox("Temporada",seasons["Temporada_ID"].tolist(),format_func=lambda x:slabels.get(x,x),key="enroll_s")
+            tid=st.selectbox("Equipo",teams["Equipo_ID"].tolist(),format_func=lambda x:tlabels.get(x,x),key="enroll_t")
+            pid=st.selectbox("Futbolista",players["Jugador_ID"].tolist(),format_func=lambda x:plabels.get(x,x),key="enroll_p")
+            number=st.text_input("Dorsal (opcional)")
+            add=st.form_submit_button("Inscribir futbolista")
+        if add:
+            key=hashlib.sha256(f"{sid}|{tid}|{pid}".encode()).hexdigest()[:18]
+            club_submit("Club_Inscripciones",{"Inscripcion_ID":"I-"+key,"Temporada_ID":sid,"Equipo_ID":tid,
+                "Jugador_ID":pid,"Dorsal":number.strip(),"Estado":"Activa"},"enroll_"+key)
+        st.caption("Si cambia de equipo o de temporada, se crea otra inscripción, conservando el mismo Jugador_ID.")
+    with tabs[4]:
+        with st.form("club_assign_pf"):
+            s=st.selectbox("Temporada",seasons["Temporada_ID"].tolist(),format_func=lambda x:slabels.get(x,x),key="assign_s")
+            t=st.selectbox("Equipo",teams["Equipo_ID"].tolist(),format_func=lambda x:tlabels.get(x,x),key="assign_t")
+            staff=st.text_input("Usuario exacto del preparador físico (Secrets)",placeholder="Ej. Danimoreno")
+            add=st.form_submit_button("Asignar acceso al PF")
+        if add:
+            if not staff.strip(): st.error("Indica un usuario de staff.")
+            else:
+                key=hashlib.sha256(f"{_name(staff)}|{s}|{t}".encode()).hexdigest()[:18]
+                club_submit("Club_Asignaciones",{"Asignacion_ID":"A-"+key,"Usuario_PF":staff.strip(),
+                     "Temporada_ID":s,"Equipo_ID":t,"Estado":"Activa"},"assign_"+key)
+        st.caption("Dar de alta un PF en este módulo NO crea su contraseña. Debe estar autorizado como staff en Streamlit Secrets.")
+        if not assignments.empty:
+            st.dataframe(assignments[["Usuario_PF","Temporada_ID","Equipo_ID","Estado"]],hide_index=True,use_container_width=True)
+
+
+def club_matches_minutes(tables: dict, username: str, director: bool = False) -> None:
+    if director:
+        club_summary_view(tables,username,is_director=True)
+        return
+    state=_record_info(tables)
+    seasons, teams, players, memberships, matches, minutes = [state[t] for t in
+        ["Club_Temporadas","Club_Equipos","Club_Jugadores","Club_Inscripciones","Club_Partidos","Club_Minutos"]]
+    st.subheader("Partidos y minutos de competición")
+    st.caption("El PF registra los minutos del futbolista por partido. Nico los consulta de forma global.")
+    if seasons.empty or teams.empty or players.empty:
+        st.info("Antes de registrar minutos hay que crear temporadas, equipos y jugadores en Organización del club.")
+        return
+    slabels=_table_labels(seasons,"Temporada_ID","Nombre")
+    tlabels=_table_labels(teams,"Equipo_ID","Nombre")
+    pnames={str(r["Jugador_ID"]):f"{r['Nombre']} {r['Apellidos']}".strip() or r["Usuario"] for _,r in players.iterrows()}
+    sid=st.selectbox("Temporada",seasons["Temporada_ID"].tolist(),format_func=lambda x:slabels.get(x,x),key="minute_season")
+    available=club_accessible_teams(tables,username,sid)
+    if not available:
+        st.warning("Este preparador físico no tiene equipos asignados para la temporada elegida.")
+        return
+    tid=st.selectbox("Equipo",available,format_func=lambda x:tlabels.get(x,x),key="minute_team")
+    mat=matches[(matches["Temporada_ID"]==sid)&(matches["Equipo_ID"]==tid)]
+    with st.expander("Añadir partido",expanded=mat.empty):
+        with st.form("add_match"):
+            played=st.date_input("Fecha del partido",value=date.today(),key="match_date")
+            opponent=st.text_input("Rival")
+            league=st.text_input("Competición")
+            home=st.selectbox("Condición",["Local","Visitante","Neutral"])
+            add=st.form_submit_button("Guardar partido")
+        if add:
+            if not opponent.strip(): st.error("Indica el rival.")
+            else:
+                club_submit("Club_Partidos",{"Partido_ID":"P-"+uuid4().hex[:12],"Temporada_ID":sid,"Equipo_ID":tid,
+                             "Fecha":played.isoformat(),"Rival":opponent.strip(),"Competicion":league.strip(),
+                             "Condicion":home,"Estado":"Activo"},"match_new")
+    if mat.empty:
+        st.info("Registra un partido antes de añadir minutos.")
+        return
+    match_ids=mat.sort_values("Fecha",ascending=False)["Partido_ID"].tolist()
+    labels={r["Partido_ID"]:f"{r['Fecha']} · {r['Rival']} ({r['Condicion']})" for _,r in mat.iterrows()}
+    mid=st.selectbox("Partido",match_ids,format_func=lambda x:labels.get(x,x),key="minute_match")
+    eligible=memberships[(memberships["Temporada_ID"]==sid)&(memberships["Equipo_ID"]==tid)]["Jugador_ID"].tolist()
+    if not eligible:
+        st.warning("No hay futbolistas inscritos en este equipo/temporada.")
+        return
+    with st.form("add_minutes"):
+        pid=st.selectbox("Jugador",eligible,format_func=lambda x:pnames.get(x,x))
+        reg_id="M-"+hashlib.sha256(f"{mid}|{pid}".encode()).hexdigest()[:20]
+        old=minutes[minutes["Registro_ID"]==reg_id]
+        old_val=int(pd.to_numeric(old.iloc[-1]["Minutos"],errors="coerce")) if not old.empty else 0
+        mins=st.number_input("Minutos disputados",min_value=0,max_value=130,value=max(0,min(130,old_val)),step=1)
+        starter=st.checkbox("Titular",value=str(old.iloc[-1]["Titular"]).lower()=="si" if not old.empty else False)
+        notes=st.text_input("Notas opcionales",value=str(old.iloc[-1]["Notas"]) if not old.empty else "")
+        submit=st.form_submit_button("Guardar minutos",type="primary")
+    if submit:
+        if not old.empty and str(mins)==str(old.iloc[-1]["Minutos"]) and ("Sí" if starter else "No")==old.iloc[-1]["Titular"] and notes.strip()==old.iloc[-1]["Notas"]:
+            st.info("No hay cambios que guardar.")
+        else:
+            club_submit("Club_Minutos",{"Registro_ID":reg_id,"Partido_ID":mid,"Jugador_ID":pid,
+                  "Minutos":str(mins),"Titular":"Sí" if starter else "No","Notas":notes.strip(),
+                  "Registrado_por":username},"minutes_"+reg_id)
+    subset=minutes[minutes["Partido_ID"]==mid].copy()
+    if subset.empty:
+        st.info("Todavía no hay minutos registrados para este partido.")
+    else:
+        subset["Jugador"]=subset["Jugador_ID"].map(lambda x:pnames.get(x,x))
+        st.dataframe(subset[["Jugador","Minutos","Titular","Notas","Actualizado_en"]].sort_values("Jugador"),
+                     use_container_width=True,hide_index=True)
+        st.caption("Actualizar un registro añade una nueva versión con el mismo identificador; la lectura muestra la más reciente.")
+
+
+def club_sessions_portal(tables: dict, username: str, director: bool=False) -> None:
+    state=_record_info(tables)
+    seasons, teams, players, memberships, sessions=[state[x] for x in
+        ["Club_Temporadas","Club_Equipos","Club_Jugadores","Club_Inscripciones","Club_Sesiones"]]
+    st.subheader("Microciclos por equipo y temporada")
+    if seasons.empty or teams.empty:
+        st.info("Primero crea la temporada y los equipos en Organización del club.")
+        return
+    slabels=_table_labels(seasons,"Temporada_ID","Nombre")
+    tlabels=_table_labels(teams,"Equipo_ID","Nombre")
+    sl=st.selectbox("Temporada", seasons["Temporada_ID"].tolist(),format_func=lambda x:slabels.get(x,x),key="v8_plan_season")
+    allowed=club_accessible_teams(tables,username,sl,director=director)
+    opts = (["*"] if director else []) + allowed
+    if not opts:
+        st.warning("No tienes equipo asignado en esta temporada.")
+        return
+    te=st.selectbox("Equipo",opts,format_func=lambda x:"Todos los equipos" if x=="*" else tlabels.get(x,x),key="v8_plan_team")
+    active=sessions[sessions["Temporada_ID"]==sl]
+    if te!="*": active=active[active["Equipo_ID"]==te]
+    if not active.empty:
+        view=active[["Fecha","Equipo_ID","Tipo","Etiqueta","Rival","Notas","ID_Sesion","Esperados_ID"]].copy()
+        view["Equipo_ID"]=view["Equipo_ID"].map(tlabels)
+        st.dataframe(view.sort_values("Fecha",ascending=False).rename(columns={"Equipo_ID":"Equipo","Esperados_ID":"Jugadores esperados (IDs)"}),
+                     hide_index=True,use_container_width=True)
+    else:
+        st.info("No hay sesiones en la selección.")
+    if director or te=="*": return
+    enrol=memberships[(memberships["Temporada_ID"]==sl)&(memberships["Equipo_ID"]==te)]
+    player_ids=enrol["Jugador_ID"].tolist()
+    plabels={r["Jugador_ID"]:f"{r['Nombre']} {r['Apellidos']}".strip() or r["Usuario"] for _,r in players.iterrows()}
+    with st.form("v8_session_new"):
+        a,b=st.columns(2)
+        with a: session_date=st.date_input("Fecha de la sesión",value=date.today(),key="v8_session_date")
+        with b: kind=st.selectbox("Tipo de sesión",["Campo","Gimnasio","Gimnasio + campo","Porteros + campo","Partido","Otro"])
+        tag=st.text_input("Etiqueta",placeholder="MD-3, técnica, fuerza…")
+        rival=st.text_input("Rival, si corresponde")
+        notes=st.text_input("Notas de planificación")
+        expected=st.multiselect("Jugadores esperados",player_ids,default=player_ids,format_func=lambda x:plabels.get(x,x))
+        submitted=st.form_submit_button("Guardar sesión",type="primary")
+    if submitted:
+        club_submit("Club_Sesiones",{"ID_Sesion":"S-"+uuid4().hex[:12],"Temporada_ID":sl,"Equipo_ID":te,
+           "Fecha":session_date.isoformat(),"Tipo":kind,"Etiqueta":tag.strip(),"Rival":rival.strip(),
+           "Notas":notes.strip(),"Esperados_ID":"|".join(expected),"Estado":"Activa"},"club_session_new")
+
+
+def club_player_enrolments(tables: dict, username: str) -> tuple[str, list[dict]]:
+    """Jugador_ID y contextos activos, sin suponer el equipo por el nombre."""
+    state=_record_info(tables)
+    player=state["Club_Jugadores"]
+    found=player[player["Usuario"].map(_name).eq(_name(username))]
+    if found.empty:
+        return "", []
+    pid=str(found.iloc[0]["Jugador_ID"])
+    rows=state["Club_Inscripciones"]
+    rows=rows[(rows["Jugador_ID"]==pid)&(rows["Estado"].str.casefold()=="activa")]
+    seasons=_table_labels(state["Club_Temporadas"],"Temporada_ID","Nombre")
+    teams=_table_labels(state["Club_Equipos"],"Equipo_ID","Nombre")
+    contexts=[]
+    for _,r in rows.iterrows():
+        contexts.append({"Jugador_ID":pid,"Temporada_ID":str(r["Temporada_ID"]),"Equipo_ID":str(r["Equipo_ID"]),
+                         "label":f"{seasons.get(r['Temporada_ID'],'Temporada')} · {teams.get(r['Equipo_ID'],'Equipo')}"})
+    starts={str(r["Temporada_ID"]):str(r["Fecha_inicio"]) for _,r in state["Club_Temporadas"].iterrows()}
+    contexts.sort(key=lambda c:starts.get(c["Temporada_ID"],""),reverse=True)
+    return pid, contexts
+
+
+def club_login_active(username: str) -> bool:
+    """Habilita usuarios añadidos a Club_Jugadores/Inscripciones sin ampliar ROSTER."""
+    if not club_ready():
+        return False
+    try:
+        data = club_read_all()
+        _, contexts = club_player_enrolments(data, username)
+        return bool(contexts)
+    except Exception:
+        return False
+
+
+def _club_forms_enabled() -> bool:
+    value = _club_secret("CLUB_FORMS_V8_ENABLED").lower()
+    return value in {"true", "1", "yes", "si", "sí"}
+
+
+def _club_form_headers_ready() -> tuple[bool, str]:
+    wanted = {"ID_Sesion", "Temporada_ID", "Equipo_ID", "Jugador_ID"}
+    try:
+        for sheet_url, name in [(CSV_TQR_URL, "Import_TQR"), (CSV_RPE_URL, "Import_RPE")]:
+            raw = load_data(sheet_url)
+            if not wanted.issubset(set(raw.columns)):
+                return False, f"La pestaña {name} necesita al final estos encabezados: ID_Sesion, Temporada_ID, Equipo_ID, Jugador_ID."
+    except Exception as exc:
+        return False, f"No se puede confirmar la estructura de cuestionarios: {exc}"
+    return True, ""
+
+
+def _club_duplicate_form(kind: str, user: str, sid: str, tid: str, team_id: str) -> tuple[bool,bool]:
+    """Devuelve (existe, comprobación fiable); bloquea si falta lectura para evitar duplicados."""
+    try:
+        url=CSV_TQR_URL if kind=="TQR" else CSV_RPE_URL
+        raw=load_data(url)
+        date_col=next((c for c in raw.columns if c.casefold().startswith("marca temporal")),None)
+        name_col=next((c for c in raw.columns if c.casefold().startswith("nombre")),None)
+        if not date_col or not name_col:
+            return False, False
+        datevals=raw[date_col].astype(str).str.strip()
+        iso=pd.to_datetime(datevals,format="%Y-%m-%d %H:%M:%S",errors="coerce")
+        local=pd.to_datetime(datevals,format="mixed",dayfirst=True,errors="coerce")
+        dated=iso.fillna(local).dt.date
+        reg=raw[(raw[name_col].map(_name)==_name(user)) & (dated == date.today()) &
+                (raw["Temporada_ID"].fillna("").astype(str).str.strip()==tid) &
+                (raw["Equipo_ID"].fillna("").astype(str).str.strip()==team_id)]
+        if kind=="TQR":
+            return (bool(reg["ID_Sesion"].fillna("").astype(str).eq(sid).any()) if sid else bool(len(reg))), True
+        if sid:
+            return bool(reg["ID_Sesion"].fillna("").astype(str).eq(sid).any()), True
+        return bool(len(reg)), True
+    except Exception:
+        return False,False
+
+
+def club_player_portal() -> None:
+    """Nuevo jugador de Equipo B/Juvenil: cuestionarios etiquetados con temporada/equipo/ID.
+
+    No altera los cuestionarios V7 del primer equipo. Se activa solo cuando
+    encabezados nuevos están preparados y CLUB_FORMS_V8_ENABLED=true.
+    """
+    username=str(st.session_state["user"])
+    show_brand(compact=True)
+    st.title(f"Hola, {username}")
+    st.caption("Área de jugador · seguimiento multiequipo")
+    if not club_ready():
+        st.error("El nuevo módulo del club todavía no está conectado.")
+        st.button("Cerrar sesión",on_click=logout)
+        return
+    try:
+        data=club_read_all()
+        pid,contexts=club_player_enrolments(data,username)
+    except Exception as exc:
+        st.error(f"No se puede consultar tu equipo: {exc}")
+        st.button("Cerrar sesión",on_click=logout)
+        return
+    if not contexts:
+        st.error("No consta una inscripción activa para tu usuario. Contacta con el responsable del club.")
+        st.button("Cerrar sesión",on_click=logout)
+        return
+    selected=st.selectbox("Equipo y temporada",list(range(len(contexts))),format_func=lambda i:contexts[i]["label"])
+    context=contexts[selected]
+    season_id,team_id=context["Temporada_ID"],context["Equipo_ID"]
+    season_data=club_current(data,"Club_Temporadas",active_only=False)
+    active_seasons=season_data[season_data["Estado"].str.casefold().eq("activa")].sort_values("Fecha_inicio",ascending=False)
+    current_sid=str(active_seasons.iloc[0]["Temporada_ID"]) if not active_seasons.empty else None
+    if season_id != current_sid:
+        st.info("La temporada seleccionada no es la temporada activa más reciente. Solo se permite consultar el histórico, no enviar nuevos cuestionarios.")
+        try:
+            t=normalize_tqr(load_data(CSV_TQR_URL));r=normalize_rpe(load_data(CSV_RPE_URL))
+            t=t[t["Jugador_ID"]==pid] if "Jugador_ID" in t else t[t["Jugador"].map(_name)==_name(username)]
+            r=r[r["Jugador_ID"]==pid] if "Jugador_ID" in r else r[r["Jugador"].map(_name)==_name(username)]
+            st.metric("Cuestionarios TQR",len(t));st.metric("Sesiones RPE",len(r))
+        except Exception as exc: st.warning(f"Histórico no disponible: {exc}")
+        st.button("Cerrar sesión",on_click=logout)
+        return
+    if not _club_forms_enabled():
+        st.warning("La activación de cuestionarios por categorías está pendiente de validación técnica. El responsable debe comprobar primero las columnas nuevas de Google Sheets y activar CLUB_FORMS_V8_ENABLED en Secrets.")
+        st.button("Cerrar sesión",on_click=logout)
+        return
+    valid,problem=_club_form_headers_ready()
+    if not valid:
+        st.error(problem)
+        st.button("Cerrar sesión",on_click=logout)
+        return
+    sessions=club_current(data,"Club_Sesiones")
+    sessions=sessions[(sessions["Temporada_ID"]==season_id)&(sessions["Equipo_ID"]==team_id)]
+    def choose_session(kind: str):
+        dates={date.today().isoformat()}
+        if kind=="RPE": dates.add((date.today()-pd.Timedelta(days=1)).isoformat())
+        visible=sessions[sessions["Fecha"].isin(dates)]
+        opts=[""]+visible["ID_Sesion"].tolist()
+        names={r["ID_Sesion"]:f"{r['Fecha']} · {r['Tipo']} · {r['Etiqueta']}" for _,r in visible.iterrows()}
+        chosen=st.selectbox("Sesión de entrenamiento",opts,
+                index=1 if len(opts)==2 else 0,
+                format_func=lambda x:names.get(x,"Sin sesión planificada"),key="v8_"+kind)
+        return chosen, len(opts)>2
+    tqr_tab,rpe_tab,history_tab=st.tabs(["🌤️ Bienestar (TQR)","🏃 Postentrenamiento (RPE)","📈 Mi seguimiento"])
+    with tqr_tab:
+        with st.form("v8_tqr"):
+            sess,ambiguous=choose_session("TQR")
+            rec=st.select_slider("¿Cómo te sientes de recuperado?",options=[1,3,5,7,9],value=7)
+            sleep=st.select_slider("Calidad del sueño",options=[1,2,3,4,5],value=3)
+            doms=st.select_slider("Dolor muscular (DOMS)",options=[1,2,3,4,5],value=1)
+            stress=st.select_slider("Estrés",options=[1,2,3,4,5],value=2)
+            zone=st.text_input("Zona de molestias (opcional)")
+            submitted=st.form_submit_button("Enviar bienestar",type="primary")
+        if submitted:
+            if ambiguous and not sess: st.error("Hay varias sesiones; selecciona una.")
+            else:
+                exists,confirmed=_club_duplicate_form("TQR",username,sess,season_id,team_id)
+                if not confirmed: st.error("No se puede verificar si ya has respondido. No se realizará un nuevo envío.")
+                elif exists: st.warning("Ya existe una respuesta para esta sesión. No se enviará otra.")
+                else:
+                    payload=[datetime.now().strftime("%Y-%m-%d %H:%M:%S"),username,f"{rec} - Escala de recuperación",
+                        f"{sleep} - Sueño",f"{doms} - DOMS",f"{stress} - Estrés",zone.strip(),
+                        sess,season_id,team_id,pid]
+                    ok,msg=submit_to_sheet("Import_TQR",payload)
+                    (st.success if ok else st.error)(msg)
+                    if ok: load_data.clear()
+    with rpe_tab:
+        with st.form("v8_rpe"):
+            sess,ambiguous=choose_session("RPE")
+            rpe=st.select_slider("¿Cómo de exigente fue la sesión?",options=list(range(1,11)),value=3)
+            session_type=st.selectbox("Tipo de sesión",["Campo","Gimnasio","Sesión de gimnasio + sesión de campo",
+                "Entrenamiento porteros + sesión de campo","Partido","Otro"])
+            duration=st.number_input("Duración de la sesión (min)",min_value=0,max_value=240,value=90,step=5)
+            notes=st.text_area("Observaciones (opcional)")
+            send=st.form_submit_button("Registrar carga",type="primary")
+        if send:
+            if ambiguous and not sess: st.error("Hay varias sesiones; selecciona una.")
+            else:
+                exists,confirmed=_club_duplicate_form("RPE",username,sess,season_id,team_id)
+                if not confirmed: st.error("No se ha podido comprobar si existe un envío previo. No se realizará un nuevo registro.")
+                elif exists: st.warning("Ya existe una respuesta para esta sesión. No se enviará otra.")
+                else:
+                    payload=[datetime.now().strftime("%Y-%m-%d %H:%M:%S"),username,f"{rpe} - Escala RPE",
+                         session_type,int(duration),notes.strip(),sess,season_id,team_id,pid]
+                    ok,msg=submit_to_sheet("Import_RPE",payload)
+                    (st.success if ok else st.error)(msg)
+                    if ok: load_data.clear()
+    with history_tab:
+        try:
+            t=normalize_tqr(load_data(CSV_TQR_URL))
+            r=normalize_rpe(load_data(CSV_RPE_URL))
+            t=t[t["Jugador"].map(_name)==_name(username)]
+            r=r[r["Jugador"].map(_name)==_name(username)]
+            a,b=st.columns(2)
+            a.metric("Respuestas TQR",len(t)); b.metric("Respuestas RPE",len(r))
+            if not r.empty: st.bar_chart(r.set_index("Fecha")[["Carga"]].tail(30))
+            if not t.empty: st.line_chart(t.set_index("Fecha")[["TQR","DOMS"]].tail(30))
+        except Exception as exc: st.warning(f"Histórico no disponible: {exc}")
+    st.button("Cerrar sesión",on_click=logout)
+
+
+def club_global_pdf(season_name: str, teams: pd.DataFrame, matches: pd.DataFrame, minutes: pd.DataFrame) -> bytes:
+    """PDF agregado multiequipo: no incluye datos de bienestar ni observaciones."""
+    from io import BytesIO
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.units import mm
+    from xml.sax.saxutils import escape
+    stream=BytesIO()
+    document=SimpleDocTemplate(stream,pagesize=A4,leftMargin=20*mm,rightMargin=20*mm,topMargin=20*mm,bottomMargin=18*mm)
+    styles=getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="clubTitle",parent=styles["Heading1"],fontSize=17,leading=20,textColor=colors.HexColor("#a5172a")))
+    styles.add(ParagraphStyle(name="clubNormal",parent=styles["BodyText"],fontSize=9,leading=13))
+    elements=[Paragraph("UCD La Cañada | Seguimiento deportivo",styles["clubTitle"]),
+              Paragraph("Resumen por temporada y equipos · " + escape(season_name),styles["clubNormal"]),
+              Spacer(1,8*mm)]
+    labels={r["Equipo_ID"]:r["Nombre"] for _,r in teams.iterrows()}
+    rows=[["Equipo","Partidos","Jugadores medidos","Minutos-jugador"]]
+    for team_id,label in sorted(labels.items(),key=lambda x:x[1]):
+        games=matches[matches["Equipo_ID"]==team_id]
+        filtered=minutes[minutes["Partido_ID"].isin(games["Partido_ID"])]
+        num=pd.to_numeric(filtered["Minutos"],errors="coerce").fillna(0).sum() if not filtered.empty else 0
+        rows.append([str(label),str(len(games)),str(filtered["Jugador_ID"].nunique()),f"{num:,.0f}"])
+    table=Table(rows,colWidths=[62*mm,26*mm,42*mm,36*mm],repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#9b172c")),
+        ("TEXTCOLOR",(0,0),(-1,0),colors.white),
+        ("GRID",(0,0),(-1,-1),0.3,colors.HexColor("#d9cbd0")),
+        ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#fcf3f5")]),
+        ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+        ("FONTSIZE",(0,0),(-1,-1),8.5),
+        ("LEFTPADDING",(0,0),(-1,-1),7),
+        ("TOPPADDING",(0,0),(-1,-1),7),
+        ("BOTTOMPADDING",(0,0),(-1,-1),7),
+    ]))
+    elements.extend([table,Spacer(1,6*mm),Paragraph(
+       "Minutos-jugador: suma de los minutos de los futbolistas con registro. "
+       "La ausencia de un registro no confirma 0 minutos disputados. "
+       "Los datos de salud y las observaciones individuales no se incluyen en este informe.",
+       styles["clubNormal"])])
+    document.build(elements)
+    return stream.getvalue()
+
+
+def director_detailed_screen(section: str, roster: list[str]) -> None:
+    """Vista completa del trabajo del PF, pero sin formularios de modificación."""
+    show_brand(compact=True)
+    st.markdown('<div class="section-kicker">Dirección deportiva · Consulta</div>',unsafe_allow_html=True)
+    st.title(section)
+    try:
+        tqr=normalize_tqr(load_data(CSV_TQR_URL))
+        rpe=valid_rpe(normalize_rpe(load_data(CSV_RPE_URL)))
+    except Exception as exc:
+        st.error(f"No se pudieron leer los cuestionarios: {exc}")
+        return
+    club_data=None
+    if club_ready():
+        try: club_data=club_read_all()
+        except Exception as exc: st.warning(f"Catálogo multiequipo no disponible: {exc}")
+    all_players=list(roster)
+    if club_data is not None:
+        catalogue=club_current(club_data,"Club_Jugadores")
+        all_players=list(dict.fromkeys(all_players+catalogue["Usuario"].tolist()))
+    with st.sidebar:
+        end=st.date_input("Fecha de referencia",value=date.today(),key="director_details_date")
+        days=st.selectbox("Ventana temporal",[7,14,28,90],index=1,key="director_details_days")
+        if st.button("Actualizar consulta",key="director_detail_refresh"):
+            load_data.clear(); club_read_all.clear(); st.rerun()
+    begin=pd.Timestamp(end)-pd.Timedelta(days=days-1)
+    finish=pd.Timestamp(end)+pd.Timedelta(days=1)
+    subset_rpe=rpe[(rpe["Fecha"]>=begin)&(rpe["Fecha"]<finish)] if not rpe.empty else rpe
+    subset_tqr=tqr[(tqr["Fecha"]>=begin)&(tqr["Fecha"]<finish)] if not tqr.empty else tqr
+    if section == "Bienestar y TQR":
+        st.caption("Último cuestionario de cada futbolista · lectura sin edición")
+        if subset_tqr.empty: st.info("Sin respuestas en el período."); return
+        recent=subset_tqr.sort_values("Fecha").drop_duplicates("Jugador",keep="last").copy()
+        recent["Semáforo"]=recent.apply(semaforo,axis=1)
+        cols=["Jugador","Fecha","TQR","Sueño","DOMS","Estrés","Zona","Semáforo"]
+        st.dataframe(recent[cols].sort_values("Jugador"),hide_index=True,use_container_width=True)
+        st.plotly_chart(plot_wellness(subset_tqr),use_container_width=True)
+    elif section == "Carga y RPE":
+        if subset_rpe.empty: st.info("Sin RPE en el período."); return
+        st.metric("Carga total registrada",f"{subset_rpe['Carga'].sum():,.0f} UA")
+        day=subset_rpe.assign(Día=subset_rpe["Fecha"].dt.normalize()).groupby("Día",as_index=False)["Carga"].sum()
+        st.plotly_chart(plot_daily(day,"Carga de todos los equipos · datos etiquetados y legados"),use_container_width=True)
+        cols=["Fecha","Jugador","Temporada_ID","Equipo_ID","RPE","Minutos","Carga","Tipo","Observaciones"]
+        st.dataframe(subset_rpe[[c for c in cols if c in subset_rpe]],hide_index=True,use_container_width=True)
+        st.caption("Los RPE antiguos que no incluyen temporada/equipo no se atribuyen automáticamente a una categoría.")
+    elif section == "Análisis semanal":
+        analytics_panel(rpe,tqr,all_players)
+    elif section == "Participación TQR y RPE":
+        sessions,ok,err=get_planned_sessions()
+        if err: st.warning(err)
+        kind=st.radio("Cuestionario",["TQR","RPE"],horizontal=True,key="director_part_kind")
+        participation_panel(tqr if kind=="TQR" else rpe,roster,sessions,kind)
+        st.caption("Este apartado muestra la planificación histórica del primer equipo; los nuevos equipos se consultan en Microciclos del club.")
+    elif section == "Microciclos":
+        st.markdown("**Planificación existente · Primer equipo**")
+        sessions,ok,err=get_planned_sessions()
+        if err: st.warning(err)
+        if sessions.empty: st.info("Sin sesiones del primer equipo.")
+        else:
+            st.dataframe(sessions[[c for c in ["Fecha","Tipo","Etiqueta","Rival","Notas","Esperados","ID_Sesion"] if c in sessions]],
+                         use_container_width=True,hide_index=True)
+            ids=sessions["ID_Sesion"].tolist()
+            selected=st.selectbox("Consultar respuestas de una sesión",ids,format_func=lambda x:session_label(sessions[sessions["ID_Sesion"]==x].iloc[0]))
+            record=sessions[sessions["ID_Sesion"]==selected].iloc[0]
+            for k,frame in [("RPE",rpe),("TQR",tqr)]:
+                matched=session_records(frame,sessions,record)
+                with st.expander(f"Respuestas {k} ({len(matched)})"):
+                    if not matched.empty: st.dataframe(matched,use_container_width=True,hide_index=True)
+                    else: st.info("No hay registros asociados.")
+        if club_data is not None:
+            st.markdown("**Planificación multiequipo**")
+            club_sessions_portal(club_data,st.session_state["user"],director=True)
+    elif section == "Jugadores y CMJ":
+        player=st.selectbox("Futbolista", sorted(all_players,key=str.casefold))
+        a,b=st.columns(2)
+        with a:
+            st.markdown("**Carga individual**")
+            rr=rpe[rpe["Jugador"].map(_name)==_name(player)]
+            if not rr.empty: st.bar_chart(rr.set_index("Fecha")[["Carga"]].tail(40))
+            else: st.info("Sin registros RPE.")
+        with b:
+            st.markdown("**Bienestar individual**")
+            tt=tqr[tqr["Jugador"].map(_name)==_name(player)]
+            if not tt.empty: st.line_chart(tt.set_index("Fecha")[["TQR","DOMS"]].tail(40))
+            else: st.info("Sin registros TQR.")
+        cmj,available,error=get_cmj_records()
+        if error: st.warning(error)
+        cmj_chart(cmj,player)
+    elif section == "Temporadas, equipos y minutos":
+        if club_data is None: st.info("Pendiente de conectar la API privada de gestión del club."); return
+        club_summary_view(club_data,st.session_state["user"],is_director=True)
+    else:
+        st.info("Apartado sin configurar.")
+
+
 def director_portal() -> None:
-    """Acceso exclusivo de consulta. No muestra formularios ni menús de staff."""
+    """Dirección deportiva: acceso completo de lectura, organizado por áreas."""
+    with st.sidebar:
+        st.markdown("### 🔴 Dirección deportiva")
+        section = st.radio("Área", ["Resumen ejecutivo", "Bienestar y TQR", "Carga y RPE",
+                                 "Análisis semanal", "Participación TQR y RPE", "Microciclos",
+                                 "Jugadores y CMJ", "Temporadas, equipos y minutos"],
+                           key="director_v8_section")
+        st.divider()
+    if section != "Resumen ejecutivo":
+        director_detailed_screen(section, ROSTER)
+        with st.sidebar:
+            st.button("Cerrar sesión",on_click=logout,key="director_v8_logout")
+        return
     show_brand(compact=True)
     st.markdown('<div class="section-kicker">Dirección deportiva</div>', unsafe_allow_html=True)
-    st.title("Resumen del primer equipo")
-    st.caption(f"{CLUB} · Usuario: {st.session_state['user']} · {APP_VERSION}")
+    st.title("Resumen ejecutivo · primer equipo")
+    st.caption(f"{CLUB} · Usuario: {st.session_state['user']} · {APP_VERSION} · Consulta el resto de equipos en «Temporadas, equipos y minutos»")
     with st.sidebar:
         st.markdown("### 🔴 Dirección deportiva")
         st.caption("Resumen ejecutivo · solo lectura")
@@ -1544,6 +2419,36 @@ def staff_portal() -> None:
         st.caption(f"{APP_VERSION} · Google Sheets · caché de lectura de 90 segundos")
     with logout_col:
         st.button("Cerrar sesión", on_click=logout)
+
+    # La gestión multiequipo usa un API privado separado del webhook histórico.
+    try:
+        allowed_first_team = st.secrets.get("first_team_staff_users", ["Danirodriguez", "Danimoreno", "Manuelcarminati"])
+    except Exception:
+        allowed_first_team = ["Danirodriguez", "Danimoreno", "Manuelcarminati"]
+    legacy_staff = {str(x).strip().casefold() for x in allowed_first_team}
+    own_user = str(st.session_state["user"])
+    with st.sidebar:
+        view_options = (["Primer equipo · Panel de rendimiento"] if own_user.casefold() in legacy_staff else [])
+        view_options += ["Club · Organización", "Club · Microciclos por equipo", "Club · Partidos y minutos"]
+        chosen_area = st.radio("Ámbito de trabajo",view_options,key="staff_v8_area")
+    if chosen_area != "Primer equipo · Panel de rendimiento":
+        if not club_ready():
+            st.info("La gestión central del club aún no está activada. Configura CLUB_API_URL y CLUB_API_TOKEN en Streamlit Secrets. El primer equipo sigue funcionando sin cambios.")
+            return
+        try:
+            tables=club_read_all()
+        except Exception as exc:
+            st.error(f"No se puede consultar la base del club: {exc}")
+            return
+        if st.button("Actualizar datos del club",key="club_v8_refresh"):
+            club_read_all.clear();st.rerun()
+        if chosen_area == "Club · Organización":
+            club_manage_portal(tables,ROSTER,own_user)
+        elif chosen_area == "Club · Microciclos por equipo":
+            club_sessions_portal(tables,own_user)
+        else:
+            club_matches_minutes(tables,own_user)
+        return
 
     try:
         raw_tqr = load_data(CSV_TQR_URL)
@@ -1844,7 +2749,13 @@ elif str(st.session_state["user"]).casefold() in get_directors():
     st.session_state["role"] = "director"
     director_portal()
 elif st.session_state["role"] == "jugador":
-    player_portal()
+    # Migración por fases: para el primer equipo los formularios V7
+    # siguen activos hasta configurar columnas y activar CLUB_FORMS_V8_ENABLED.
+    if (club_login_active(st.session_state["user"]) and
+        (_club_forms_enabled() or not is_active_player(st.session_state["user"]))):
+        club_player_portal()
+    else:
+        player_portal()
 elif st.session_state["role"] == "staff":
     staff_portal()
 else:
