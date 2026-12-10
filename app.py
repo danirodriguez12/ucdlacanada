@@ -33,7 +33,7 @@ st.set_page_config(
 )
 
 CLUB = "UCD La Cañada Atlético"
-APP_VERSION = "8.2 beta · Equipos, usuarios y permisos"
+APP_VERSION = "8.3 · Navegación de dirección deportiva"
 CSV_TQR_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTNC-xJmcfT39bVMWEjqGAbfTUv1kRRudtLWwTQvsoCDy_gb5ggcCyZaHkqAT9CkoQhQ2v8eB0jTPjc/pub?gid=0&single=true&output=csv"
 )
@@ -3327,50 +3327,6 @@ def club_v82_sessions_for_summary(tables:dict,scope:dict,players:list[str]) -> p
     return pd.DataFrame(columns=SESSION_COLS)
 
 
-def club_v82_import_roster(tables:dict,username:str) -> None:
-    if club_v82_role(username,tables)!=ROLE_DIRECTOR:
-        st.error("Solo dirección deportiva puede vincular el histórico del primer equipo.");return
-    seasons=club_current(tables,"Club_Temporadas",active_only=False)
-    teams=club_current(tables,"Club_Equipos",active_only=False)
-    first=teams[teams["Nombre"].map(_name).eq("primer equipo")]
-    if first.empty or seasons.empty:
-        st.info("Primero crea la temporada 2026/27 y el Primer equipo.");return
-    sid_opts=seasons[seasons["Nombre"].isin(["2026/27","2026/2027"])]["Temporada_ID"].tolist()
-    if not sid_opts:
-        st.warning("Crea la temporada histórica 2026/27 antes de importar sus jugadores.");return
-    sid=st.selectbox("Temporada de origen",sid_opts,format_func=lambda x:_table_labels(seasons,"Temporada_ID","Nombre").get(x,x),key="v82_import_season")
-    tid=st.selectbox("Equipo de destino",first["Equipo_ID"].tolist(),format_func=lambda x:_table_labels(first,"Equipo_ID","Nombre").get(x,x),key="v82_import_team")
-    players=club_current(tables,"Club_Jugadores",active_only=False)
-    entries=club_current(tables,"Club_Inscripciones",active_only=False)
-    known={_name(u):str(pid) for u,pid in zip(players["Usuario"],players["Jugador_ID"]) if str(u).strip()}
-    enrolled={(str(r["Jugador_ID"]),str(r["Temporada_ID"]),str(r["Equipo_ID"])) for _,r in entries.iterrows() if r["Estado"]=="Activa"}
-    profiles=load_profiles()
-    profile_map={_name(r["Usuario"]):r for _,r in profiles.iterrows()}
-    overview=[]; payload=[]
-    for username in ROSTER:
-        profile=profile_map.get(_name(username),{})
-        pid=known.get(_name(username),"")
-        status="Inscrito" if pid and (pid,sid,tid) in enrolled else ("Ficha existente · falta inscripción" if pid else "Ficha nueva")
-        overview.append({"Usuario":username,"Situación":status})
-        payload.append({"usuario":username,"nombre":str(profile.get("Nombre",username) or username),
-          "apellidos":str(profile.get("Apellidos","") or ""),"nacimiento":str(profile.get("Fecha_nacimiento","") or ""),
-          "posicion":str(profile.get("Posicion","") or ""),"dorsal":str(profile.get("Dorsal","") or "")})
-    st.dataframe(pd.DataFrame(overview),hide_index=True,use_container_width=True)
-    with st.form("v82_import_legacy"):
-        sure=st.checkbox("He comprobado que es la temporada 2026/27 y el Primer equipo")
-        go=st.form_submit_button("Vincular plantilla histórica (sin duplicados)",type="primary")
-    if go:
-        if not sure:st.error("Confirma el equipo de destino.")
-        else:
-            try:
-                result=club_api("import_legacy_roster",values={"temporada_id":sid,"equipo_id":tid,"players":payload})
-                club_read_all.clear()
-                st.success(f"Importación guardada: {result.get('created',0)} fichas creadas, {result.get('enrolled',0)} inscripciones y {result.get('existing',0)} fichas reutilizadas.")
-                st.info("Los datos RPE/TQR antiguos no se han modificado. La plataforma los relaciona por usuario, fecha y Primer equipo histórico.")
-            except Exception as exc:
-                st.error(f"Importación no confirmada: {exc}. Comprueba los registros antes de repetir.")
-
-
 def club_v82_user_management(tables:dict, username:str) -> None:
     if club_v82_role(username,tables)!=ROLE_DIRECTOR:
         st.error("Solo dirección deportiva puede gestionar cuentas y permisos.");return
@@ -3545,9 +3501,11 @@ def club_v82_operational(tables:dict,scope:dict,username:str,section:str) -> Non
     elif section=="Análisis semanal":
         if player_names: analytics_panel(rpe,tqr,player_names)
         else: st.info("Todavía no hay jugadores inscritos en la selección.")
-    elif section=="Participación TQR y RPE":
-        st.subheader("Control de participación por sesión")
-        kind=st.radio("Cuestionario",["TQR","RPE"],horizontal=True,key="v82_part_kind")
+    elif section in ("Participación TQR y RPE", "Participación TQR", "Participación RPE"):
+        kind = ("TQR" if section=="Participación TQR" else
+                "RPE" if section=="Participación RPE" else
+                st.radio("Cuestionario",["TQR","RPE"],horizontal=True,key="v82_part_kind"))
+        st.subheader(f"Participación · {kind}")
         if sessions.empty:st.info("Planifica una sesión para conocer pendientes y respuestas.");return
         target=sessions.sort_values("Fecha",ascending=False)
         sid=st.selectbox("Sesión",target["ID_Sesion"].tolist(),format_func=lambda x:session_label(target[target["ID_Sesion"]==x].iloc[0]),key="v82_part_session")
@@ -3588,6 +3546,57 @@ def club_v82_operational(tables:dict,scope:dict,username:str,section:str) -> Non
                     "Fecha":dt.isoformat(),"Tipo":kind,"Etiqueta":tag,"Rival":rival,"Notas":notes,
                     "Esperados_ID":"|".join(expected),"Estado":"Activa"},"v82_session_create")
         elif editor:st.info("Selecciona un solo equipo para crear una sesión.")
+    elif section=="Jugadores":
+        st.subheader("Plantilla y evolución individual")
+        if players.empty:
+            st.info("No hay jugadores inscritos en la selección.")
+            return
+        visible=[c for c in ("Nombre", "Apellidos", "Usuario", "Posicion", "Lateralidad", "Fecha_nacimiento") if c in players.columns]
+        if visible:
+            st.dataframe(players[visible].sort_values("Nombre"),hide_index=True,use_container_width=True)
+        if not player_names:
+            st.info("No hay usuarios de jugadores para consultar sus registros.")
+            return
+        player=st.selectbox("Consultar futbolista",player_names,key="v83_player_detail")
+        detail=players[players["Usuario"].map(_name)==_name(player)]
+        if not detail.empty:
+            row=detail.iloc[0]
+            parts=[str(row.get(c,"")).strip() for c in ("Nombre","Apellidos")]
+            st.markdown("**"+" ".join(p for p in parts if p)+"**")
+            st.caption("Posición: "+str(row.get("Posicion","") or "Sin completar")+
+                       " · Lateralidad: "+str(row.get("Lateralidad","") or "Sin completar"))
+        a,b=st.columns(2)
+        with a:
+            own=now_tqr[now_tqr["Jugador"].map(_name)==_name(player)]
+            st.markdown("**Bienestar (TQR)**")
+            if own.empty:st.info("Sin respuestas TQR para el periodo seleccionado.")
+            else:st.plotly_chart(plot_wellness(own),use_container_width=True)
+        with b:
+            own=now_rpe[now_rpe["Jugador"].map(_name)==_name(player)]
+            st.markdown("**Carga interna (RPE)**")
+            if own.empty:st.info("Sin respuestas RPE para el periodo seleccionado.")
+            else:
+                daily=own.assign(Día=own["Fecha"].dt.normalize()).groupby("Día",as_index=False)["Carga"].sum()
+                st.plotly_chart(plot_daily(daily,"Carga individual"),use_container_width=True)
+                notes=own[own["Observaciones"].fillna("").astype(str).str.strip().ne("")]
+                if not notes.empty:
+                    with st.expander("Observaciones RPE del periodo"):
+                        st.dataframe(notes[["Fecha","Observaciones"]].sort_values("Fecha",ascending=False),
+                                     hide_index=True,use_container_width=True)
+        st.caption("Para editar o dar de alta futbolistas: Gestión → Jugadores y fichas.")
+    elif section=="CMJ":
+        st.subheader("Seguimiento de salto vertical · CMJ")
+        if not player_names:
+            st.info("No hay jugadores inscritos en la selección.")
+            return
+        player=st.selectbox("Consultar futbolista",player_names,key="v83_cmj_player")
+        if club_v82_is_legacy_scope(tables,scope):
+            cmj,available,error=get_cmj_records()
+            if error:st.warning(error)
+            cmj_chart(cmj,player)
+            if editor:cmj_staff_entry(cmj,player,available)
+        else:
+            st.info("Las mediciones CMJ de otras categorías requieren el registro de equipo y temporada antes de habilitarse.")
     elif section=="Jugadores y CMJ":
         st.subheader("Evolución individual")
         if not player_names:st.info("No hay jugadores inscritos en el equipo.");return
@@ -3627,6 +3636,46 @@ def club_v82_operational(tables:dict,scope:dict,username:str,section:str) -> Non
         if editor:st.info("Para añadir minutos selecciona «Gestión · Partidos y minutos»; se respetarán tus equipos asignados.")
 
 
+
+def club_v83_director_navigation() -> tuple[str,str]:
+    """Navegación jerárquica de Nico sin cambiar la autorización ni las consultas."""
+    groups=["Resumen Club","Bienestar TQR","Carga y RPE","Participación",
+            "Jugadores y competición","Microciclos","Gestión"]
+    submenus={
+        "Resumen Club": {
+            "Resumen general":"Resumen ejecutivo",
+            "Análisis semanal":"Análisis semanal",
+        },
+        "Participación": {
+            "Cuestionario TQR":"Participación TQR",
+            "Cuestionario RPE":"Participación RPE",
+        },
+        "Jugadores y competición": {
+            "Jugadores":"Jugadores",
+            "CMJ · Saltos":"CMJ",
+            "Partidos y minutos":"Partidos y minutos",
+        },
+        "Gestión": {
+            "Temporadas y categorías":"Gestión · Temporadas y categorías",
+            "Jugadores y fichas":"Gestión · Jugadores",
+            "Partidos y minutos":"Gestión · Partidos y minutos",
+            "Usuarios y permisos":"Gestión · Usuarios y permisos",
+        },
+    }
+    direct={"Bienestar TQR":"Bienestar y TQR", "Carga y RPE":"Carga y RPE",
+            "Microciclos":"Microciclos"}
+    with st.sidebar:
+        st.markdown("### 🔴 Dirección deportiva")
+        st.caption("CONSULTA Y GESTIÓN DEL CLUB")
+        group=st.radio("Menú principal",groups,key="v83_director_group")
+        if group in submenus:
+            st.caption("APARTADOS DE "+group.upper())
+            label=st.radio("Submenú",list(submenus[group]),key="v83_sub_"+groups.index(group).__str__(),
+                           label_visibility="collapsed")
+            return submenus[group][label],f"{group} · {label}"
+    return direct[group],group
+
+
 def club_v82_portal() -> None:
     username=str(st.session_state["user"])
     role=st.session_state["role"]
@@ -3642,24 +3691,27 @@ def club_v82_portal() -> None:
     if current_role!=role or current_role not in ROLE_LIST:
         st.warning("Los permisos de esta sesión han cambiado. Vuelve a iniciar sesión.")
         logout();return
+    if role==ROLE_DIRECTOR:
+        section,page_title=club_v83_director_navigation()
+    else:
+        # PF y entrenadores mantienen su navegación actual.
+        with st.sidebar:
+            st.markdown("### 🔴 "+role)
+            sections=["Resumen ejecutivo","Bienestar y TQR","Carga y RPE","Análisis semanal",
+                      "Participación TQR y RPE","Microciclos","Jugadores y CMJ","Partidos y minutos"]
+            if role==ROLE_PF:
+                sections += ["Gestión · Jugadores","Gestión · Partidos y minutos"]
+            section=st.radio("Área",sections,key="v82_section")
+        page_title=section
     with st.sidebar:
-        st.markdown("### 🔴 "+role)
-        sections=["Resumen ejecutivo","Bienestar y TQR","Carga y RPE","Análisis semanal",
-                  "Participación TQR y RPE","Microciclos","Jugadores y CMJ","Partidos y minutos"]
-        if role==ROLE_DIRECTOR:
-            sections += ["Gestión · Temporadas y categorías","Gestión · Jugadores", "Gestión · Usuarios y permisos","Importar primer equipo histórico"]
-        elif role==ROLE_PF:
-            sections += ["Gestión · Jugadores","Gestión · Partidos y minutos"]
-        section=st.radio("Área",sections,key="v82_section")
         st.divider()
     show_brand(compact=True)
     st.markdown(f'<div class="section-kicker">{html.escape(role)} · Área autorizada</div>',unsafe_allow_html=True)
-    st.title(section)
+    st.title(page_title)
     scope=club_v82_scope(tables,username)
     with st.sidebar:st.button("Cerrar sesión",on_click=logout,key="v82_signout")
     club_v82_own_password()
     if section=="Gestión · Usuarios y permisos":club_v82_user_management(tables,username);return
-    if section=="Importar primer equipo histórico":club_v82_import_roster(tables,username);return
     if section=="Gestión · Temporadas y categorías":club_v81_org(tables,username);return
     if section=="Gestión · Jugadores":club_v81_players(tables,username);return
     if section=="Gestión · Partidos y minutos":club_matches_minutes(tables,username);return
